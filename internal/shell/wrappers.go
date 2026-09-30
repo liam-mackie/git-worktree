@@ -33,7 +33,7 @@ func shellName(name string) (string, error) {
 	}
 }
 
-// Init emits a function definition, never a command to change the caller's directory.
+// Init emits navigation and completion initialization for the calling shell.
 func Init(name, executable string) (string, error) {
 	name, err := shellName(name)
 	if err != nil {
@@ -43,17 +43,19 @@ func Init(name, executable string) (string, error) {
 		return "", fmt.Errorf("shell integration requires an absolute executable path, got %q", executable)
 	}
 	if name == "fish" {
-		return strings.ReplaceAll(fishWrapper, "__WT_EXECUTABLE__", quote(name, executable)), nil
+		return strings.ReplaceAll(fishWrapper+"\ncommand __WT_EXECUTABLE__ completion fish | source\n", "__WT_EXECUTABLE__", quote(name, executable)), nil
 	}
 	emulate, index := "", "0"
+	completion := bashCompletion
 	if name == "zsh" {
 		emulate, index = "  emulate -L zsh\n", "1"
+		completion = "\nif (( ! $+functions[compdef] )); then\n  autoload -Uz compinit\n  compinit\nfi\neval \"$(command __WT_EXECUTABLE__ completion zsh)\"\n"
 	}
 	return strings.NewReplacer(
 		"__WT_EXECUTABLE__", quote(name, executable),
 		"__WT_EMULATE__", emulate,
 		"__WT_INDEX__", index,
-	).Replace(posixWrapper), nil
+	).Replace(posixWrapper + completion), nil
 }
 
 func quote(name, value string) string {
@@ -64,7 +66,7 @@ func quote(name, value string) string {
 }
 
 const posixWrapper = `wt() {
-__WT_EMULATE__  local _wt_argument _wt_path _wt_skip=0 _wt_switch=0 _wt_index=__WT_INDEX__
+__WT_EMULATE__  local _wt_argument _wt_path _wt_skip=0 _wt_command= _wt_index=__WT_INDEX__
   for _wt_argument in "$@"; do
     if (( _wt_skip )); then
       _wt_skip=0
@@ -72,19 +74,23 @@ __WT_EMULATE__  local _wt_argument _wt_path _wt_skip=0 _wt_switch=0 _wt_index=__
       case "$_wt_argument" in
         -C|--directory) _wt_skip=1 ;;
         -C?*|--directory=*) ;;
-        switch) _wt_switch=1; break ;;
+        switch) _wt_command=__switch; break ;;
+        tui) _wt_command=__tui; break ;;
         *) break ;;
       esac
     fi
     _wt_index=$((_wt_index + 1))
   done
-  if (( ! _wt_switch )); then
+  if [[ -z "$_wt_command" ]] && (( _wt_index == $# + __WT_INDEX__ && ! _wt_skip )) && [[ -t 0 && -t 1 ]]; then
+    _wt_command=__tui
+  fi
+  if [[ -z "$_wt_command" ]]; then
     command __WT_EXECUTABLE__ "$@"
     return "$?"
   fi
   local -a _wt_arguments
   _wt_arguments=("$@")
-  _wt_arguments[_wt_index]=__switch
+  _wt_arguments[_wt_index]=$_wt_command
   # The sentinel protects path newlines from command substitution's trimming.
   if _wt_path=$(
     if command __WT_EXECUTABLE__ "${_wt_arguments[@]}"; then
@@ -109,7 +115,7 @@ __WT_EMULATE__  local _wt_argument _wt_path _wt_skip=0 _wt_switch=0 _wt_index=__
 const fishWrapper = `function wt --description 'Manage and navigate Git worktrees'
     set -l _wt_index 1
     set -l _wt_skip 0
-    set -l _wt_switch 0
+    set -l _wt_command ''
     for _wt_argument in $argv
         if test $_wt_skip -eq 1
             set _wt_skip 0
@@ -119,7 +125,10 @@ const fishWrapper = `function wt --description 'Manage and navigate Git worktree
                     set _wt_skip 1
                 case '-C*' '--directory=*'
                 case switch
-                    set _wt_switch 1
+                    set _wt_command __switch
+                    break
+                case tui
+                    set _wt_command __tui
                     break
                 case '*'
                     break
@@ -127,12 +136,15 @@ const fishWrapper = `function wt --description 'Manage and navigate Git worktree
         end
         set _wt_index (math $_wt_index + 1)
     end
-    if test $_wt_switch -eq 0
+    if test -z "$_wt_command"; and test $_wt_index -eq (math (count $argv) + 1); and test $_wt_skip -eq 0; and test -t 0; and test -t 1
+        set _wt_command __tui
+    end
+    if test -z "$_wt_command"
         command __WT_EXECUTABLE__ $argv
         return $status
     end
     set -l _wt_arguments $argv
-    set _wt_arguments[$_wt_index] __switch
+    set _wt_arguments[$_wt_index] $_wt_command
     # NUL separates the untouched output from its exit status. split0 preserves
     # empty fields and embedded/trailing newlines instead of splitting lines.
     set -l _wt_capture (begin
@@ -155,4 +167,27 @@ const fishWrapper = `function wt --description 'Manage and navigate Git worktree
     end
     return 0
 end
+`
+
+const bashCompletion = `
+if ! declare -F _get_comp_words_by_ref >/dev/null; then
+  for _wt_completion_file in "${BASH_COMPLETION:-}" \
+      /opt/homebrew/etc/bash_completion /usr/local/etc/bash_completion \
+      /opt/homebrew/share/bash-completion/bash_completion \
+      /usr/local/share/bash-completion/bash_completion \
+      /usr/share/bash-completion/bash_completion /etc/bash_completion; do
+    if [[ -n "$_wt_completion_file" && -r "$_wt_completion_file" ]]; then
+      source "$_wt_completion_file"
+      if declare -F _get_comp_words_by_ref >/dev/null; then
+        break
+      fi
+    fi
+  done
+  unset _wt_completion_file
+fi
+if declare -F _get_comp_words_by_ref >/dev/null; then
+  eval "$(command __WT_EXECUTABLE__ completion bash)"
+else
+  printf '%s\n' 'wt: Bash completions require bash-completion (1.3+). Install it with your package manager, then reload your shell configuration.' >&2
+fi
 `

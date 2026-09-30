@@ -27,7 +27,7 @@ func command(out, errOut io.Writer) *cobra.Command {
 	var directory string
 	root := &cobra.Command{
 		Use: "wt", Short: "Manage Git worktrees from the command line or terminal UI",
-		Long:         "Manage Git worktrees without a separate registry. Run wt in a terminal to browse, or wt list for scriptable output.\n\nNew worktrees default to a sibling <repo>.worktrees directory. Set a repository override with:\n  git config --local wt.root ../custom-worktrees\nRelative wt.root paths are anchored to the main checkout; --path is relative to -C or your current directory.\n\nInstall current-shell navigation with: wt shell install\nThen activate it as instructed and use: wt switch [branch-or-path]",
+		Long:         "Manage Git worktrees without a separate registry. Run wt in a terminal to browse, or wt list for scriptable output.\n\nNew worktrees default to a sibling <repo>.worktrees directory. Set a repository override with:\n  git config --local wt.root ../custom-worktrees\nRelative wt.root paths are anchored to the main checkout; --path is relative to -C or your current directory.\n\nInstall current-shell navigation and completions with: wt shell install\nAfter activation, Enter in wt or wt tui changes your shell's directory. Use wt switch [branch-or-path] for direct navigation, or wt pick to print a selected path for scripts.",
 		SilenceUsage: true, SilenceErrors: true,
 		Args: cobra.NoArgs,
 	}
@@ -53,6 +53,9 @@ func command(out, errOut io.Writer) *cobra.Command {
 			return nil
 		}
 		_, err = fmt.Fprintln(out, path)
+		if err == nil && !requireSelection {
+			fmt.Fprintln(errOut, "To change your shell's directory on Enter, run 'wt shell install' and activate the shell integration.")
+		}
 		return err
 	}
 	listing := func(cmd *cobra.Command, asJSON bool) error {
@@ -82,6 +85,7 @@ func command(out, errOut io.Writer) *cobra.Command {
 	}
 	var asJSON bool
 	list := &cobra.Command{Use: "list", Short: "List registered worktrees and local status", Args: cobra.NoArgs,
+		Long: "List registered worktrees and local status.\n\nIgnored files do not make a worktree dirty. They remain counted in JSON and TUI details, and wt remove deletes them without requiring --force.",
 		RunE: func(cmd *cobra.Command, _ []string) error { return listing(cmd, asJSON) }}
 	list.Flags().BoolVar(&asJSON, "json", false, "Emit JSON instead of a table")
 	root.AddCommand(list)
@@ -118,6 +122,10 @@ func command(out, errOut io.Writer) *cobra.Command {
 		}}
 	navigate.SetOut(errOut)
 	root.AddCommand(navigate)
+	navigateTUI := &cobra.Command{Use: "__tui", Hidden: true, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return browse(cmd, true) }}
+	navigateTUI.SetOut(errOut)
+	root.AddCommand(navigateTUI)
 	var from, newPath string
 	create := &cobra.Command{Use: "new <branch>", Short: "Create a new branch and linked worktree", Args: cobra.ExactArgs(1),
 		Long:    "Create a new branch from --from (default HEAD) and check it out in a linked worktree.\nBranch slashes become hyphens in generated directory names. Existing destinations are never reused.\nNo fetch is performed; use an existing local or remote-tracking ref as the starting point.",
@@ -157,6 +165,7 @@ func command(out, errOut io.Writer) *cobra.Command {
 	root.AddCommand(add)
 	var force bool
 	remove := &cobra.Command{Use: "remove <branch-or-path>", Short: "Remove a linked worktree, retaining its branch", Args: cobra.ExactArgs(1),
+		Long: "Remove a linked worktree, retaining its branch.\n\nIgnored files are deleted during normal removal. Staged, unstaged, and nonignored untracked changes require --force to discard.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := open(cmd)
 			if err != nil {
@@ -164,7 +173,7 @@ func command(out, errOut io.Writer) *cobra.Command {
 			}
 			return s.Remove(cmd.Context(), args[0], force)
 		}}
-	remove.Flags().BoolVar(&force, "force", false, "Discard local files, including ignored files; never overrides locks or main/current protection")
+	remove.Flags().BoolVar(&force, "force", false, "Discard staged, unstaged, and nonignored untracked changes; never overrides locks or main/current protection")
 	root.AddCommand(remove)
 	root.AddCommand(&cobra.Command{Use: "move <branch-or-path> <destination>", Short: "Move a linked worktree using Git", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -222,8 +231,8 @@ func command(out, errOut io.Writer) *cobra.Command {
 }
 
 func shellCommand(out io.Writer) *cobra.Command {
-	cmd := &cobra.Command{Use: "shell", Short: "Install optional current-shell navigation", Args: cobra.NoArgs}
-	init := &cobra.Command{Use: "init <bash|zsh|fish>", Short: "Print shell initialization code", Args: cobra.ExactArgs(1),
+	cmd := &cobra.Command{Use: "shell", Short: "Install current-shell navigation and completions", Args: cobra.NoArgs}
+	init := &cobra.Command{Use: "init <bash|zsh|fish>", Short: "Print navigation and completion initialization code", Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			executable, err := os.Executable()
 			if err != nil {
@@ -240,7 +249,7 @@ func shellCommand(out io.Writer) *cobra.Command {
 	for _, action := range []string{"install", "status", "uninstall"} {
 		var selectedShell string
 		sub := &cobra.Command{Use: action, Short: map[string]string{
-			"install":   "Install wt navigation without replacing existing shell configuration",
+			"install":   "Install wt navigation and completions without replacing existing shell configuration",
 			"status":    "Inspect installed shell integration",
 			"uninstall": "Remove only shell integration owned by wt",
 		}[action], Args: cobra.NoArgs,

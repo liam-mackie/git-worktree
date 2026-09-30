@@ -35,7 +35,7 @@ func Run(ctx context.Context, service *worktree.Service) (string, error) {
 	defer cancel()
 	m := newModel(ctx, service)
 	if width, height, sizeErr := term.GetSize(int(os.Stderr.Fd())); sizeErr == nil {
-		m.width, m.height = width, height
+		m.width, m.height = max(1, width-2), max(2, height-1)
 		m.resizeInputs()
 	}
 	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(tty), tea.WithOutput(os.Stderr), tea.WithAltScreen())
@@ -59,7 +59,7 @@ func Run(ctx context.Context, service *worktree.Service) (string, error) {
 type model struct {
 	ctx           context.Context
 	service       *worktree.Service
-	width, height int
+	width, height int // Interior columns and rows including the titled top border.
 	styles        styles
 
 	items           []worktree.Worktree
@@ -115,11 +115,10 @@ type mutationMsg struct {
 
 func newModel(ctx context.Context, service *worktree.Service) *model {
 	m := &model{
-		ctx: ctx, service: service, width: 80, height: 24,
+		ctx: ctx, service: service, width: 78, height: 23,
 		styles: newStyles(), statuses: make(map[string]worktree.Status),
 	}
 	m.filter = m.newInput("branch or path")
-	m.filter.Prompt = "/ "
 	m.resizeInputs()
 	return m
 }
@@ -160,7 +159,7 @@ func (m *model) nextInspection() tea.Cmd {
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width, m.height = msg.Width, msg.Height
+		m.width, m.height = max(1, msg.Width-2), max(2, msg.Height-1)
 		m.resizeInputs()
 		return m, nil
 	case inventoryMsg:
@@ -222,6 +221,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				d.refsError = ""
 			}
+			if d == m.dialog && d.kind == createDialog {
+				var focus tea.Cmd
+				if d.focus >= 0 && !m.inputVisible(d.focus) {
+					focus = m.focusControl(0)
+				}
+				return m, tea.Batch(focus, m.previewDestination(false))
+			}
 		}
 		return m, nil
 	case destinationRequestMsg:
@@ -240,12 +246,19 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.receiveRemoval(msg)
 	case pruneMsg:
 		if d := m.findDialog(msg.id); d != nil && d.checkVersion == msg.version {
-			d.checking = false
-			d.preview = msg.output
-			d.ready = msg.err == nil && strings.TrimSpace(msg.output) != ""
-			d.choice = false
+			d.checking, d.ready = false, false
+			d.focus = cancelControl
+			d.err, d.pruneEntries = "", nil
 			if msg.err != nil {
 				d.err = msg.err.Error()
+			} else {
+				d.pruneEntries = msg.entries
+				for _, entry := range msg.entries {
+					if entry.Prune {
+						d.ready = true
+						break
+					}
+				}
 			}
 		}
 		return m, nil
@@ -262,7 +275,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dialog != nil && (m.dialog.kind == removeDialog || m.dialog.kind == forceDialog) {
 				m.dialog.kind = removeDialog
 				m.dialog.inputs = nil
-				m.dialog.choice = false
+				m.focusControl(cancelControl)
 				m.dialog.checking = true
 				m.dialog.ready = false
 				cmds = append(cmds, m.checkRemoval())
@@ -294,7 +307,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.busy != "" {
 			return m, nil
 		}
-		if m.width < 32 || m.height < 10 {
+		if m.terminalTooSmall() {
 			switch msg.String() {
 			case "q", "esc":
 				if m.dialog != nil {
@@ -338,9 +351,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.filtering = false
 				m.rebuildVisible(path)
 				return m, nil
-			case "enter":
+			case "tab", "shift+tab":
 				m.filter.Blur()
 				m.filtering = false
+				return m, nil
+			case "enter":
+				if item, ok := m.selected(); ok {
+					return m, m.selectWorktree(item)
+				}
 				return m, nil
 			case "up", "down":
 				m.navigate(msg.String())
@@ -365,7 +383,7 @@ func (m *model) updateList(key tea.KeyMsg) tea.Cmd {
 		return tea.Quit
 	case "up", "down", "j", "k", "home", "end", "g", "G", "pgup", "pgdown", "ctrl+u", "ctrl+d":
 		m.navigate(key.String())
-	case "/":
+	case "/", "tab", "shift+tab":
 		m.previousFilter = m.filter.Value()
 		m.filtering = true
 		return m.filter.Focus()
@@ -382,7 +400,7 @@ func (m *model) updateList(key tea.KeyMsg) tea.Cmd {
 		}
 	case "n", "d", "m", "l", "p":
 		if m.loading {
-			m.notice = "Waiting for the worktree inventory; navigation is still available."
+			m.notice = "Loading worktrees · navigation available"
 			return nil
 		}
 		m.problem, m.notice = "", ""
@@ -394,7 +412,7 @@ func (m *model) updateList(key tea.KeyMsg) tea.Cmd {
 		}
 		item, ok := m.selected()
 		if !ok {
-			m.problem = "Select a worktree first; clear the filter if no rows are visible."
+			m.problem = "No worktree selected · clear filter"
 			return nil
 		}
 		switch key.String() {
@@ -416,7 +434,7 @@ func (m *model) updateFilter(msg tea.Msg) tea.Cmd {
 	if !printableInput(input.Value()) {
 		input.SetValue(before)
 		m.filter = input
-		m.problem = "Non-printing characters cannot be entered in the filter."
+		m.problem = "Filter requires printable characters"
 		return cmd
 	}
 	m.filter = input
@@ -490,7 +508,7 @@ func (m *model) selectWorktree(item worktree.Worktree) tea.Cmd {
 		m.setError(err)
 		return nil
 	}
-	m.busy = "Checking selected worktree..."
+	m.busy = "Checking worktree..."
 	ctx, service, path := m.ctx, m.service, item.Path
 	return func() tea.Msg {
 		item, err := service.Resolve(ctx, path)
@@ -505,7 +523,7 @@ func (m *model) selectWorktree(item worktree.Worktree) tea.Cmd {
 			return selectedMsg{err: fmt.Errorf("worktree is unavailable: %w", err)}
 		}
 		if !info.IsDir() {
-			return selectedMsg{err: errors.New("the selected worktree path is not a directory")}
+			return selectedMsg{err: errors.New("selected worktree path is not a directory")}
 		}
 		return selectedMsg{path: item.Path}
 	}
@@ -513,10 +531,10 @@ func (m *model) selectWorktree(item worktree.Worktree) tea.Cmd {
 
 func selectionError(item worktree.Worktree) error {
 	if item.Bare {
-		return errors.New("a bare repository has no checkout to select; press n to add a worktree")
+		return errors.New("bare repository · n: add checkout")
 	}
 	if item.Missing {
-		return errors.New("this worktree directory is missing; restore it or press p to preview pruning its registration")
+		return errors.New("checkout missing · restore it or p: prune preview")
 	}
 	return nil
 }
@@ -524,13 +542,13 @@ func selectionError(item worktree.Worktree) error {
 func protectedReason(item worktree.Worktree) string {
 	switch {
 	case item.Main:
-		return "The main worktree cannot be removed or moved."
+		return "Main worktree · move/remove blocked"
 	case item.Current:
-		return "The current worktree cannot be removed or moved; switch elsewhere first."
+		return "Current worktree · switch elsewhere to move/remove"
 	case item.Locked:
-		return "This worktree is locked; unlock it with l before removing or moving it."
+		return "Locked worktree · l: unlock before move/remove"
 	case item.Bare:
-		return "A bare repository cannot be removed or moved as a worktree."
+		return "Bare repository · move/remove blocked"
 	}
 	return ""
 }
@@ -539,7 +557,9 @@ func (m *model) setError(err error) {
 	m.notice = ""
 	if m.dialog != nil {
 		m.dialog.err = err.Error()
-		m.dialog.choice = false
+		if len(m.dialog.inputs) == 0 || m.dialog.kind == forceDialog {
+			m.focusControl(cancelControl)
+		}
 		m.dialog.followFocus = true
 	} else {
 		m.problem = err.Error()

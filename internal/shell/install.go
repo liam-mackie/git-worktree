@@ -84,15 +84,18 @@ func Install(name, executable string) (string, error) {
 	}
 	var result strings.Builder
 	if len(changes) == 0 {
-		fmt.Fprintf(&result, "wt integration for %s is already installed.\n", name)
+		fmt.Fprintf(&result, "wt navigation and completions for %s are already installed.\n", name)
 	} else {
-		fmt.Fprintf(&result, "Installed wt integration for %s.\n", name)
+		fmt.Fprintf(&result, "Installed wt navigation and completions for %s.\n", name)
 		result.WriteString(changeDetails(changes))
 	}
 	for _, file := range files {
 		if file.required {
 			fmt.Fprintf(&result, "  %s: %s\n", file.role, placement(file))
 		}
+	}
+	if name == "bash" {
+		result.WriteString("Bash completions require bash-completion 1.3+; standard installation paths are loaded automatically.\n")
 	}
 	fmt.Fprintf(&result, "Activate in your %s session by running (not performed automatically):\n  source %s", name, quote(name, files[0].path))
 	return result.String(), nil
@@ -159,11 +162,14 @@ func Uninstall(name string) (string, error) {
 	var result strings.Builder
 	fmt.Fprintf(&result, "Removed managed wt integration for %s.\n", name)
 	result.WriteString(changeDetails(changes))
-	deactivate := "unset -f wt"
-	if name == "fish" {
-		deactivate = "functions --erase wt"
+	deactivate := "unset -f wt; complete -r wt"
+	switch name {
+	case "zsh":
+		deactivate = "unfunction wt; compdef -d wt"
+	case "fish":
+		deactivate = "functions --erase wt; complete --erase --command wt"
 	}
-	fmt.Fprintf(&result, "Existing shell sessions are unchanged. To remove the function in your %s session, run:\n  %s", name, deactivate)
+	fmt.Fprintf(&result, "Existing shell sessions are unchanged. Start a new shell, or disable navigation and completions in your %s session with:\n  %s", name, deactivate)
 	return result.String(), nil
 }
 

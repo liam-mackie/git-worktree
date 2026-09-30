@@ -7,7 +7,12 @@ import (
 	"strings"
 )
 
+// Create creates an explicitly named local branch without changing existing refs.
 func (s *Service) Create(ctx context.Context, branch, from, path string) (string, error) {
+	return s.create(ctx, branch, from, path, false)
+}
+
+func (s *Service) create(ctx context.Context, branch, from, path string, track bool) (string, error) {
 	branch, err := s.branchName(ctx, branch)
 	if err != nil {
 		return "", err
@@ -44,10 +49,35 @@ func (s *Service) Create(ctx context.Context, branch, from, path string) (string
 	}
 	// Keeping the verified spelling allows Git's normal upstream configuration
 	// when --from names a remote-tracking branch; no fetching or resetting occurs.
-	if _, err := runGit(ctx, s.Directory, false, "worktree", "add", "--no-guess-remote", "-b", branch, "--", destination, from); err != nil {
+	args := []string{"worktree", "add", "--no-guess-remote"}
+	if track {
+		args = append(args, "--track")
+	}
+	args = append(args, "-b", branch, "--", destination, from)
+	if _, err := runGit(ctx, s.Directory, false, args...); err != nil {
 		return "", fmt.Errorf("create worktree for %q: %w", branch, err)
 	}
 	return destination, nil
+}
+
+// Track creates a local tracking branch for an explicit remote-tracking ref.
+// Existing local branches are never reset or silently substituted.
+func (s *Service) Track(ctx context.Context, remote, path string) (string, error) {
+	name := strings.TrimPrefix(remote, "refs/remotes/")
+	refs, err := s.Refs(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, ref := range refs {
+		if !ref.Remote || ref.Name != name {
+			continue
+		}
+		if ref.LocalName == "" {
+			return "", fmt.Errorf("remote ref %q has no configured remote; use a new branch with an explicit starting ref instead", name)
+		}
+		return s.create(ctx, ref.LocalName, "refs/remotes/"+ref.Name, path, true)
+	}
+	return "", fmt.Errorf("remote branch %q is not available locally; fetch it with Git first", name)
 }
 
 func (s *Service) Add(ctx context.Context, ref, path string, detach bool) (string, error) {

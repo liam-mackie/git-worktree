@@ -187,6 +187,7 @@ func (s *Service) Refs(ctx context.Context) ([]Ref, error) {
 		return nil, err
 	}
 	var refs []Ref
+	hasRemote := false
 	remaining := string(output)
 	for remaining != "" {
 		line, rest, terminated := strings.Cut(remaining, "\n")
@@ -206,6 +207,26 @@ func (s *Service) Refs(ctx context.Context) ([]Ref, error) {
 			refs = append(refs, Ref{Name: strings.TrimPrefix(name, "refs/heads/")})
 		case strings.HasPrefix(name, "refs/remotes/"):
 			refs = append(refs, Ref{Name: strings.TrimPrefix(name, "refs/remotes/"), Remote: true})
+			hasRemote = true
+		}
+	}
+	if hasRemote {
+		output, err := runGit(ctx, s.Directory, false, "remote")
+		if err != nil {
+			return nil, err
+		}
+		remotes := strings.Split(strings.TrimSuffix(string(output), "\n"), "\n")
+		for i := range refs {
+			if !refs[i].Remote {
+				continue
+			}
+			longest := 0
+			for _, remote := range remotes {
+				if len(remote) > longest && strings.HasPrefix(refs[i].Name, remote+"/") {
+					refs[i].LocalName = strings.TrimPrefix(refs[i].Name, remote+"/")
+					longest = len(remote)
+				}
+			}
 		}
 	}
 	return refs, nil

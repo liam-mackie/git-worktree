@@ -6,6 +6,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/help"
+	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/liammackie/git-worktree/internal/worktree"
@@ -14,26 +17,40 @@ import (
 type styles struct {
 	normal   lipgloss.Style
 	title    lipgloss.Style
-	accent   lipgloss.Style
 	muted    lipgloss.Style
 	selected lipgloss.Style
 	danger   lipgloss.Style
 	success  lipgloss.Style
+	border   lipgloss.Style
+	keys     lipgloss.Style
+	hints    help.Model
 }
 
 func newStyles() styles {
 	// Capability detection and all styling belong to stderr, never the captured
 	// stdout channel that carries the selected, unescaped path.
 	renderer := lipgloss.NewRenderer(os.Stderr)
-	base := renderer.NewStyle()
+	base := renderer.NewStyle().Foreground(lipgloss.Color("#cad3f5")).Background(lipgloss.Color("#24273a"))
+	bar := base.Background(lipgloss.Color("#1e2030"))
 	return styles{
 		normal:   base,
-		title:    base.Bold(true).Foreground(lipgloss.Color("75")),
-		accent:   base.Foreground(lipgloss.Color("81")),
-		muted:    base.Foreground(lipgloss.Color("245")),
-		selected: base.Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("237")),
-		danger:   base.Foreground(lipgloss.Color("203")),
-		success:  base.Foreground(lipgloss.Color("114")),
+		title:    base.Bold(true),
+		muted:    base.Foreground(lipgloss.Color("#939ab7")),
+		selected: base.Bold(true).Foreground(lipgloss.Color("#24273a")).Background(lipgloss.Color("#b7bdf8")),
+		danger:   base.Foreground(lipgloss.Color("#ed8796")),
+		success:  base.Foreground(lipgloss.Color("#a6da95")),
+		border:   base.Foreground(lipgloss.Color("#5b6078")),
+		keys:     bar,
+		hints: help.Model{
+			ShortSeparator: " • ",
+			Ellipsis:       "…",
+			Styles: help.Styles{
+				ShortKey:       bar.Bold(true),
+				ShortDesc:      bar.Foreground(lipgloss.Color("#939ab7")),
+				ShortSeparator: bar.Foreground(lipgloss.Color("#5b6078")),
+				Ellipsis:       bar.Foreground(lipgloss.Color("#939ab7")),
+			},
+		},
 	}
 }
 
@@ -103,20 +120,51 @@ func (m *model) wrapped(text string, style lipgloss.Style) []string {
 	return lines
 }
 
-func (m *model) fitView(lines []string) string {
-	if len(lines) > max(1, m.height) {
-		lines = lines[:max(1, m.height)]
+func (m *model) fitView(lines []string, footerDivider int) string {
+	if m.width < 4 || m.height < 2 {
+		return cell("wt", max(1, m.width+2))
 	}
-	for i := range lines {
-		lines[i] = ansi.Truncate(lines[i], max(1, m.width), "…")
+	title := "wt"
+	if len(lines) > 0 {
+		title = ansi.Strip(lines[0])
 	}
-	return strings.Join(lines, "\n")
+	title = " " + ansi.Truncate(title, m.width-4, "…") + " "
+	border := m.styles.border
+	framed := make([]string, 0, m.height+1)
+	framed = append(framed, border.Render("┌─")+m.styles.title.Render(title)+border.Render(strings.Repeat("─", max(0, m.width-1-ansi.StringWidth(title)))+"┐"))
+	for row := 1; row < m.height; row++ {
+		line := ""
+		if row < len(lines) {
+			line = lines[row]
+		}
+		left, right := "│", "│"
+		if row == footerDivider {
+			left, right = "├", "┤"
+		}
+		framed = append(framed, border.Render(left)+m.styles.normal.Render(cell(line, m.width))+border.Render(right))
+	}
+	framed = append(framed, border.Render("└"+strings.Repeat("─", m.width)+"┘"))
+	return strings.Join(framed, "\n")
+}
+
+func (m *model) panelSections() bool {
+	return m.height >= 18
+}
+
+func (m *model) section(title string) string {
+	label := "─ " + title + " "
+	return m.styles.border.Render(label + strings.Repeat("─", max(0, m.width-ansi.StringWidth(label))))
+}
+
+func (m *model) terminalTooSmall() bool {
+	return m.width < 30 || m.height < 9
 }
 
 func (m *model) View() string {
-	if m.width < 32 || m.height < 10 {
-		lines := m.wrapped("wt: resize the terminal to at least 32 columns and 10 rows. q/esc cancels; Ctrl+C interrupts.", m.styles.muted)
-		return m.fitView(lines)
+	if m.terminalTooSmall() {
+		lines := m.wrapped("wt | Minimum 32 columns × 10 rows", m.styles.muted)
+		lines = append(lines, m.wrapped("q/esc cancel  ctrl+c interrupt", m.styles.muted)...)
+		return m.fitView(lines, -1)
 	}
 	if m.help {
 		return m.helpView()
@@ -127,43 +175,43 @@ func (m *model) View() string {
 	return m.listView()
 }
 
-func (m *model) listFooter() []string {
+func (m *model) listFooter() footer {
 	if m.busy != "" {
-		return []string{
-			m.styles.muted.Render("Checking selection; Ctrl+C interrupts."),
-			m.styles.muted.Render("Other actions resume after completion."),
-		}
+		return m.keyFooter(interruptHints)
+	}
+	if m.filtering {
+		return m.keyFooter(filterHints)
+	}
+	if m.height < 12 {
+		return m.keyFooter(minimalBrowseHints)
+	}
+	if m.width < 40 {
+		return m.keyFooter(compactNavigationHints, compactManagementHints)
 	}
 	if m.width < 72 {
-		return []string{
-			m.styles.muted.Render("j/k move  / filter  enter select"),
-			m.styles.muted.Render("n d m l p r   ? help   q/esc quit"),
-		}
+		return m.keyFooter(mediumNavigationHints, mediumManagementHints)
 	}
-	return []string{
-		m.styles.muted.Render("j/k move  / filter  enter select  n new  d remove  m move"),
-		m.styles.muted.Render("l lock/unlock  p prune  r refresh  ? help  q/esc quit"),
-	}
+	return m.keyFooter(browseNavigationHints, browseManagementHints)
 }
 
 func (m *model) feedbackLines() []string {
-	text, style := m.notice, m.styles.success
+	label, text, style := "Done", m.notice, m.styles.success
 	switch {
 	case m.problem != "":
-		text, style = m.problem, m.styles.danger
+		label, text, style = "Error", m.problem, m.styles.danger
 	case m.inventoryError != "":
-		text, style = "Inventory: "+m.inventoryError+" (r to retry)", m.styles.danger
+		label, text, style = "Inventory", m.inventoryError, m.styles.danger
 	case m.busy != "":
-		text, style = m.busy, m.styles.accent
+		label, text, style = "Status", m.busy, m.styles.normal
 	}
 	if text == "" {
-		return []string{""}
+		return nil
 	}
-	lines := m.wrapped(safeText(text), style)
+	lines := m.field(label, text, style)
 	limit := max(1, min(3, m.height/8))
 	if len(lines) > limit {
 		lines = lines[:limit]
-		lines[limit-1] = ansi.Truncate(lines[limit-1], max(1, m.width-3), "") + "..."
+		lines[limit-1] = ansi.Truncate(lines[limit-1], max(1, m.width-1), "") + "…"
 	}
 	return lines
 }
@@ -182,20 +230,125 @@ func (m *model) detailCapacity() int {
 }
 
 func (m *model) tableRowHeight() int {
-	if m.width < 64 {
+	if m.width < 64 && m.height >= 12 {
 		return 2
 	}
 	return 1
 }
 
 func (m *model) tableCapacity() int {
-	fixed := 5 + m.detailCapacity() + len(m.feedbackLines()) + len(m.listFooter())
+	fixed := 4 + m.detailCapacity() + len(m.feedbackLines()) + len(m.listFooter().lines)
+	if m.panelSections() {
+		fixed++
+		if m.detailCapacity() > 0 {
+			fixed++
+		}
+	}
 	return max(1, (m.height-fixed)/m.tableRowHeight())
 }
 
 func cell(value string, width int) string {
 	value = ansi.Truncate(value, max(0, width), "…")
 	return value + strings.Repeat(" ", max(0, width-ansi.StringWidth(value)))
+}
+
+func (m *model) formValueWidth() int {
+	return max(1, m.width-13)
+}
+
+func (m *model) fieldPrefix(label string) string {
+	return m.styles.muted.Render(cell(label, 10) + " │ ")
+}
+
+func (m *model) field(label, value string, style lipgloss.Style) []string {
+	values := strings.Split(ansi.Wrap(safeText(value), m.formValueWidth(), "/"), "\n")
+	for i, value := range values {
+		key := ""
+		if i == 0 {
+			key = label
+		}
+		values[i] = m.fieldPrefix(key) + style.Render(value)
+	}
+	return values
+}
+
+// Every control has visible boundaries and a focus marker even without color.
+// Disabled controls use crossed boundaries rather than color alone.
+func (m *model) control(value string, focused, enabled bool) string {
+	if m.busy != "" {
+		focused, enabled = false, false
+		value = ansi.Strip(value)
+	}
+	marker, style := " ", m.styles.normal
+	if focused {
+		marker, style = ">", m.styles.selected
+	}
+	if !enabled {
+		return m.styles.muted.Render(marker + "[-" + value + "-]")
+	}
+	return style.Render(marker + "[ " + value + " ]")
+}
+
+func (m *model) inputControl(input textinput.Model, focused bool) string {
+	if focused {
+		input.TextStyle = m.styles.selected
+		input.PlaceholderStyle = m.styles.selected
+		input.Cursor.Style = m.styles.selected.Reverse(true)
+		input.Cursor.TextStyle = m.styles.selected
+	}
+	return m.control(input.View(), focused, true)
+}
+
+func wrappedRow(values []string, widths []int) []string {
+	columns := make([][]string, len(values))
+	height := 1
+	for i, value := range values {
+		columns[i] = strings.Split(ansi.Wrap(safeText(value), max(1, widths[i]), "/"), "\n")
+		height = max(height, len(columns[i]))
+	}
+	lines := make([]string, height)
+	for row := range height {
+		var line strings.Builder
+		for column, values := range columns {
+			if column > 0 {
+				line.WriteString(" │ ")
+			}
+			value := ""
+			if row < len(values) {
+				value = values[row]
+			}
+			line.WriteString(cell(value, widths[column]))
+		}
+		lines[row] = line.String()
+	}
+	return lines
+}
+
+func (m *model) changesTable(status worktree.Status) []string {
+	style := m.styles.success
+	if status.Dirty() {
+		style = m.styles.danger
+	}
+	labels := []string{"Staged", "Unstaged", "Untracked", "Ignored"}
+	counts := []int{status.Staged, status.Unstaged, status.Untracked, status.Ignored}
+	if m.width < 40 {
+		var lines []string
+		for i, label := range labels {
+			lines = append(lines, m.field(label, strconv.Itoa(counts[i]), style)...)
+		}
+		return lines
+	}
+	width := min(12, (m.width-3)/4)
+	var header, values strings.Builder
+	for i, label := range labels {
+		if i > 0 {
+			header.WriteByte(' ')
+			values.WriteByte(' ')
+		}
+		header.WriteString(cell(strings.ToUpper(label), width))
+		values.WriteString(cell(strconv.Itoa(counts[i]), width))
+	}
+	return []string{m.styles.muted.Render(header.String()), style.Render(values.String())}
 }
 
 func (m *model) tableColumns() (branch, state, path int) {
@@ -207,30 +360,23 @@ func (m *model) tableColumns() (branch, state, path int) {
 }
 
 func (m *model) listView() string {
-	lines := []string{
-		m.styles.title.Render("wt  Git worktrees"),
-		m.styles.muted.Render("Repository: " + strconv.Quote(m.service.MainPath)),
-	}
-	if m.filtering {
-		lines = append(lines, m.filter.View())
-	} else if m.filter.Value() != "" {
-		lines = append(lines, "Filter: "+safeText(m.filter.Value())+"  (/ to edit)")
-	} else {
-		lines = append(lines, m.styles.muted.Render("Filter: all worktrees  (/ to edit)"))
-	}
-	summary := fmt.Sprintf("%d of %d worktrees", len(m.visible), len(m.items))
-	if len(m.visible) > 0 {
-		summary += fmt.Sprintf(" | row %d", m.index+1)
-	}
+	title := fmt.Sprintf("wt · Worktrees  %d/%d", len(m.visible), len(m.items))
 	if m.loading {
-		summary += " | loading inventory..."
+		title += "  loading"
 	} else if len(m.statuses) < m.inspectionTotal {
-		summary += fmt.Sprintf(" | local status %d/%d", len(m.statuses), m.inspectionTotal)
+		title += fmt.Sprintf("  scan %d/%d", len(m.statuses), m.inspectionTotal)
 	}
-	lines = append(lines, m.styles.muted.Render(summary))
+	lines := []string{
+		m.styles.title.Render(title),
+		m.fieldPrefix("Repository") + safeText(m.service.MainPath),
+	}
+	lines = append(lines, m.fieldPrefix("Filter")+m.inputControl(m.filter, m.filtering))
+	if m.panelSections() {
+		lines = append(lines, m.section("Worktrees"))
+	}
 	branchWidth, stateWidth, pathWidth := m.tableColumns()
 	if m.tableRowHeight() == 2 {
-		lines = append(lines, m.styles.muted.Render("BRANCH / STATE   (path below)"))
+		lines = append(lines, m.styles.muted.Render("  "+cell("BRANCH", m.width/2-2)+" STATE"))
 	} else {
 		lines = append(lines, m.styles.muted.Render("  "+cell("BRANCH", branchWidth)+" "+cell("STATE", stateWidth)+" "+cell("PATH", pathWidth)))
 	}
@@ -239,15 +385,15 @@ func (m *model) listView() string {
 	for row := range capacity {
 		index := start + row
 		if index >= len(m.visible) {
+			text := ""
 			if row == 0 {
-				text := "No worktrees match the filter. Press / to edit it."
+				text = "No matches"
 				if m.loading {
-					text = "Loading worktree inventory..."
+					text = "Loading…"
 				}
-				lines = append(lines, m.styles.muted.Render(text))
-			} else {
-				lines = append(lines, "")
+				text = m.control(text, !m.filtering, false)
 			}
+			lines = append(lines, text)
 			if m.tableRowHeight() == 2 {
 				lines = append(lines, "")
 			}
@@ -255,21 +401,35 @@ func (m *model) listView() string {
 		}
 		item := m.items[m.visible[index]]
 		status, known := m.statuses[item.Path]
-		prefix, style := "  ", m.styles.normal
+		prefix, style := "│ ", m.styles.normal
 		if index == m.index {
-			prefix, style = "> ", m.styles.selected
+			prefix = "• "
+			if !m.filtering && m.busy == "" {
+				prefix, style = "> ", m.styles.selected
+			}
+		}
+		if m.busy != "" {
+			style = m.styles.muted
 		}
 		branch, state, path := branchLabel(item), stateLabel(item, status, known), safeText(item.Path)
 		if m.tableRowHeight() == 2 {
-			lines = append(lines, style.Render(prefix+branch+"  ["+state+"]"), style.Render("  "+path))
+			lines = append(lines, style.Render(cell(prefix+cell(branch, m.width/2-2)+" "+state, m.width)), style.Render(cell("  "+path, m.width)))
 		} else {
 			lines = append(lines, style.Render(prefix+cell(branch, branchWidth)+" "+cell(state, stateWidth)+" "+cell(path, pathWidth)))
 		}
 	}
+	if m.panelSections() && m.detailCapacity() > 0 {
+		lines = append(lines, m.section("Details"))
+	}
 	lines = append(lines, m.selectedDetails()...)
 	lines = append(lines, m.feedbackLines()...)
-	lines = append(lines, m.listFooter()...)
-	return m.fitView(lines)
+	footer := m.listFooter()
+	for len(lines)+len(footer.lines) < m.height {
+		lines = append(lines, "")
+	}
+	divider := len(lines) + footer.divider
+	lines = append(lines, footer.lines...)
+	return m.fitView(lines, divider)
 }
 
 func (m *model) selectedDetails() []string {
@@ -278,55 +438,48 @@ func (m *model) selectedDetails() []string {
 		return nil
 	}
 	var lines []string
-	item, ok := m.selected()
-	if !ok {
-		lines = append(lines, m.styles.muted.Render("No worktree selected."))
-	} else {
+	add := func(label, value string, style lipgloss.Style) {
+		lines = append(lines, m.field(label, value, style)...)
+	}
+	if item, ok := m.selected(); ok {
 		status, known := m.statuses[item.Path]
 		switch {
 		case item.Bare:
-			lines = append(lines, m.styles.muted.Render("Local: bare repository; add a linked checkout with n."))
+			add("Status", "Bare", m.styles.muted)
 		case item.Missing:
-			lines = append(lines, m.styles.danger.Render("Local: checkout directory is missing; p previews stale registrations."))
+			add("Status", "Missing checkout", m.styles.danger)
 		case !known:
-			lines = append(lines, m.styles.muted.Render("Local: checking staged, unstaged, untracked and ignored files..."))
+			add("Status", "Checking…", m.styles.muted)
 		case status.Error != "":
-			lines = append(lines, m.styles.danger.Render("Local status unavailable: "+safeText(status.Error)))
+			add("Error", status.Error, m.styles.danger)
 		default:
-			style := m.styles.success
-			if status.Dirty() {
-				style = m.styles.danger
-			}
-			lines = append(lines, style.Render("Local: "+localSummary(status)))
+			lines = append(lines, m.changesTable(status)...)
 		}
-		lines = append(lines, "Path: "+strconv.Quote(item.Path))
-		tracking := "Tracking: no upstream"
-		if status.Error != "" {
-			tracking = "Tracking: unavailable until local status can be read"
-		} else if !known && !item.Bare && !item.Missing {
-			tracking = "Tracking: checking..."
+		add("Path", item.Path, m.styles.normal)
+		tracking := "—"
+		if !known || status.Error != "" {
+			tracking = "Unknown"
 		} else if status.Upstream != "" {
-			tracking = fmt.Sprintf("Tracking: %s | %d ahead, %d behind", safeText(status.Upstream), status.Ahead, status.Behind)
+			tracking = fmt.Sprintf("%s  +%d -%d", status.Upstream, status.Ahead, status.Behind)
 		}
-		lines = append(lines, m.styles.muted.Render(tracking))
-		commit := safeText(shortHead(item.Head))
+		add("Upstream", tracking, m.styles.normal)
+		commit := shortHead(item.Head)
 		if commit == "" {
 			commit = "(unborn)"
 		}
 		if status.Subject != "" {
-			commit += " " + safeText(status.Subject)
+			commit += " " + status.Subject
 		}
-		lines = append(lines, "Commit: "+commit)
-		state := "State: " + stateLabel(item, status, known)
+		add("Commit", commit, m.styles.normal)
+		add("State", stateLabel(item, status, known), m.styles.normal)
 		if item.Locked && item.LockReason != "" {
-			state += " | " + strconv.Quote(item.LockReason)
+			add("Lock", item.LockReason, m.styles.normal)
 		}
-		lines = append(lines, m.styles.muted.Render(state))
 		if item.Prunable {
-			lines = append(lines, m.styles.danger.Render("Prunable: "+safeText(item.PruneReason)))
-		} else {
-			lines = append(lines, "Branch: "+branchLabel(item))
+			add("Prunable", item.PruneReason, m.styles.danger)
 		}
+	} else {
+		add("Selection", "—", m.styles.muted)
 	}
 	if len(lines) > capacity {
 		lines = lines[:capacity]
@@ -340,40 +493,11 @@ func (m *model) selectedDetails() []string {
 func (m *model) dialogTitle() string {
 	switch m.dialog.kind {
 	case createDialog:
-		return "Add a worktree"
-	case removeDialog:
-		return "Review worktree removal"
-	case forceDialog:
-		return "Confirm discarding local files"
-	case moveDialog:
-		return "Move a worktree"
-	case lockDialog:
-		return "Lock a worktree"
-	case unlockDialog:
-		return "Unlock a worktree"
-	case pruneDialog:
-		return "Preview stale registrations"
-	case existingDialog:
-		return "Branch already checked out"
-	default:
-		return "Worktree manager"
-	}
-}
-
-func (m *model) actionLabel() string {
-	switch m.dialog.kind {
-	case createDialog:
-		if m.dialog.mode == newBranchMode {
-			return "Create"
-		}
 		return "Add"
 	case removeDialog:
-		if m.dialog.status.Dirty() {
-			return "Review force removal"
-		}
-		return "Remove worktree"
+		return "Remove"
 	case forceDialog:
-		return "Discard files and remove"
+		return "Force remove"
 	case moveDialog:
 		return "Move"
 	case lockDialog:
@@ -381,70 +505,91 @@ func (m *model) actionLabel() string {
 	case unlockDialog:
 		return "Unlock"
 	case pruneDialog:
-		return "Apply prune"
+		return "Prune"
 	case existingDialog:
-		return "Select existing checkout"
+		return "Existing checkout"
+	default:
+		return "Worktrees"
+	}
+}
+
+func (m *model) actionLabel() string {
+	switch m.dialog.kind {
+	case createDialog:
+		d := m.dialog
+		if d.mode == branchMode && len(d.inputs) > 0 {
+			if _, remote := d.remoteBranch(); !remote {
+				if _, ok := existingCheckout(m.items, d.inputs[0].Value()); ok {
+					return "Review checkout"
+				}
+			}
+		}
+		return "Create"
+	case removeDialog:
+		if m.dialog.status.Dirty() {
+			return "Review force"
+		}
+		return "Remove"
+	case forceDialog:
+		return "Force remove"
+	case moveDialog:
+		return "Move"
+	case lockDialog:
+		return "Lock"
+	case unlockDialog:
+		return "Unlock"
+	case pruneDialog:
+		prune, _ := m.pruneCounts()
+		return fmt.Sprintf("Prune %d", prune)
+	case existingDialog:
+		return "Select checkout"
 	default:
 		return "Confirm"
 	}
 }
 
-func (m *model) dialogFooter() []string {
+func (m *model) dialogFooter() footer {
 	d := m.dialog
-	if m.busy != "" {
-		lines := m.wrapped(safeText(m.busy), m.styles.accent)
-		return append(lines, m.wrapped("Ctrl+C interrupts. Refresh before retrying an interrupted operation.", m.styles.muted)...)
+	action := m.control(m.actionLabel(), d.focus == actionControl, m.actionEnabled())
+	cancel := m.control("Cancel", d.focus == cancelControl, true)
+	lines := []string{cancel + "  " + action}
+	if ansi.StringWidth(lines[0]) > m.width {
+		lines = []string{cancel, action}
 	}
-	action, cancel := "[ "+m.actionLabel()+" ]", "[ Cancel ]"
-	if len(d.inputs) > 0 {
-		if d.focus == len(d.inputs) {
-			action = m.styles.selected.Render(action)
+	bar := m.keyFooter(interruptHints)
+	if m.busy == "" {
+		activation := activateHint
+		if m.inputVisible(d.focus) {
+			activation = submitHint
+			if d.focus == d.referenceField() && d.refIndex >= 0 {
+				activation = acceptHint
+			}
 		}
-		if d.focus == len(d.inputs)+1 {
-			cancel = m.styles.selected.Render(cancel)
-		}
-	} else {
-		if !d.ready || d.checking {
-			action = m.styles.muted.Render(action)
-		}
-		if d.choice {
-			action = m.styles.selected.Render(action)
-		} else {
-			cancel = m.styles.selected.Render(cancel)
+		bar = m.keyFooter(focusHints, []key.Binding{activation, cancelHint})
+		if d.focus >= 0 && d.focus == d.referenceField() {
+			bar = m.keyFooter(focusHints, []key.Binding{activation, cancelHint}, suggestionHints)
+		} else if d.focus == modeControl || d.focus == overrideControl {
+			bar = m.keyFooter(focusHints, []key.Binding{activation, cancelHint}, choiceHints)
 		}
 	}
-	buttons := action + "  " + cancel
-	if len(d.inputs) == 0 {
-		buttons = cancel + "  " + action
-	}
-	lines := strings.Split(ansi.Wrap(buttons, max(1, m.width), ""), "\n")
-	if d.kind == createDialog {
-		lines = append(lines, m.wrapped("alt+1 new  alt+2 existing  alt+3 detached", m.styles.muted)...)
-	}
-	hint := "tab next  enter activate  ctrl+s submit  esc cancel"
-	if len(d.inputs) == 0 {
-		hint = "tab/left/right choose  enter confirm  esc cancel"
-	}
-	if d.kind == removeDialog || d.kind == pruneDialog {
-		hint += "  r recheck"
-	}
-	hint += "  pgup/pgdown scroll"
-	return append(lines, m.wrapped(hint, m.styles.muted)...)
+	bar.divider += len(lines)
+	bar.lines = append(lines, bar.lines...)
+	return bar
 }
 
 func (m *model) dialogCapacity() int {
-	return max(1, m.height-2-len(m.dialogFooter()))
+	return max(1, m.height-1-len(m.dialogFooter().lines))
 }
 
 func (m *model) dialogOffset(lines []string, focus, capacity int) int {
 	d := m.dialog
 	offset := min(max(0, d.scroll), max(0, len(lines)-capacity))
 	if d.followFocus && focus >= 0 {
-		if focus < offset {
-			offset = focus
-		}
 		if focus >= offset+capacity {
 			offset = focus - capacity + 1
+		}
+		if focus < offset {
+			offset = focus
 		}
 	}
 	return min(max(0, offset), max(0, len(lines)-capacity))
@@ -452,265 +597,508 @@ func (m *model) dialogOffset(lines []string, focus, capacity int) int {
 
 func (m *model) dialogView() string {
 	body, focus := m.dialogBody()
-	capacity := m.dialogCapacity()
+	footer := m.dialogFooter()
+	capacity := max(1, m.height-1-len(footer.lines))
 	offset := m.dialogOffset(body, focus, capacity)
 	end := min(len(body), offset+capacity)
-	lines := []string{m.styles.title.Render("wt / " + m.dialogTitle())}
+	title := "wt / " + m.dialogTitle()
+	if m.busy != "" {
+		title += " · Running"
+	}
+	lines := []string{m.styles.title.Render(title)}
 	lines = append(lines, body[offset:end]...)
 	for len(lines) < capacity+1 {
 		lines = append(lines, "")
 	}
-	scroll := ""
-	if len(body) > capacity {
-		scroll = fmt.Sprintf("Rows %d-%d of %d | pgup/pgdown scroll", offset+1, end, len(body))
+	var hints []string
+	if m.busy == "" && (m.dialog.kind == removeDialog || m.dialog.kind == pruneDialog) {
+		hints = append(hints, "r check")
 	}
-	lines = append(lines, m.styles.muted.Render(scroll))
-	lines = append(lines, m.dialogFooter()...)
-	return m.fitView(lines)
+	if len(body) > capacity {
+		hints = append(hints, fmt.Sprintf("pgup/dn %d-%d/%d", offset+1, end, len(body)))
+	}
+	footer.lines[footer.divider] = m.footerRule(strings.Join(hints, " · "))
+	divider := len(lines) + footer.divider
+	lines = append(lines, footer.lines...)
+	return m.fitView(lines, divider)
+}
+
+func (m *model) pruneCounts() (prune, keep int) {
+	for _, entry := range m.dialog.pruneEntries {
+		if entry.Prune {
+			prune++
+		} else {
+			keep++
+		}
+	}
+	return
+}
+
+func (m *model) pruneColumns() []int {
+	if m.width < 80 {
+		return []int{11, max(1, m.width-14)}
+	}
+	available := m.width - 9
+	branch := min(22, available/5)
+	reason := available / 4
+	return []int{11, branch, available - 11 - branch - reason, reason}
+}
+
+func (m *model) pruneHeader() []string {
+	d := m.dialog
+	if d.kind != pruneDialog {
+		return nil
+	}
+	prune, keep := m.pruneCounts()
+	summary := fmt.Sprintf("Prune %d · Keep %d", prune, keep)
+	if d.checking {
+		summary = "Checking…"
+	} else if d.err != "" {
+		summary = "Unavailable"
+	}
+	lines := m.field("Preview", summary, m.styles.normal)
+	lines = append(lines, m.field("Scope", "Registrations", m.styles.normal)...)
+	lines = append(lines, m.field("Retained", "Files + branches", m.styles.success)...)
+	if !d.checking && d.err == "" && len(d.pruneEntries) > 0 {
+		if m.panelSections() {
+			lines = append(lines, m.section("Registrations"))
+		}
+		labels := []string{"ACTION", "BRANCH"}
+		if m.width >= 80 {
+			labels = append(labels, "PATH / REGISTRATION", "REASON")
+		}
+		for _, line := range wrappedRow(labels, m.pruneColumns()) {
+			lines = append(lines, m.styles.muted.Render(line))
+		}
+	}
+	return lines
+}
+
+func (m *model) pruneRows() []string {
+	var lines []string
+	widths := m.pruneColumns()
+	for i, entry := range m.dialog.pruneEntries {
+		action, style := "Keep", m.styles.normal
+		if entry.Prune {
+			action, style = "Prune", m.styles.danger
+		}
+		if entry.Locked {
+			action, style = "Keep/Locked", m.styles.normal
+		}
+		branch, path, reason := entry.Branch, entry.Path, entry.Reason
+		if branch == "" {
+			branch = "—"
+		}
+		if path == "" {
+			path = "worktrees/" + entry.ID
+		}
+		if reason == "" {
+			reason = "—"
+		}
+		values := []string{action, branch}
+		if m.width >= 80 {
+			values = append(values, path, reason)
+		}
+		for _, line := range wrappedRow(values, widths) {
+			lines = append(lines, style.Render(line))
+		}
+		if m.width < 80 {
+			label := "Path"
+			if entry.Path == "" {
+				label = "Registry"
+			}
+			lines = append(lines, m.field(label, path, m.styles.normal)...)
+			lines = append(lines, m.field("Reason", reason, m.styles.normal)...)
+			if i < len(m.dialog.pruneEntries)-1 {
+				lines = append(lines, "")
+			}
+		}
+	}
+	return lines
 }
 
 func (m *model) dialogBody() ([]string, int) {
 	d := m.dialog
 	var lines []string
 	focus := -1
-	add := func(text string, style lipgloss.Style) { lines = append(lines, m.wrapped(text, style)...) }
+	add := func(label, value string, style lipgloss.Style) {
+		lines = append(lines, m.field(label, value, style)...)
+	}
 	input := func(index int, label string) {
-		add(label, m.styles.muted)
 		if d.focus == index {
 			focus = len(lines)
 		}
-		lines = append(lines, d.inputs[index].View())
+		lines = append(lines, m.fieldPrefix(label)+m.inputControl(d.inputs[index], d.focus == index))
 		if d.focus == index && index == d.referenceField() {
-			refLines, selected := m.refChoices()
-			if selected >= 0 {
-				focus = len(lines) + selected
+			choices := m.refChoices()
+			if d.refIndex >= 0 {
+				start, _ := m.refWindow(len(d.matchingRefs()))
+				focus = len(lines) + 1 + d.refIndex - start
 			}
-			lines = append(lines, refLines...)
+			lines = append(lines, choices...)
+		}
+	}
+	choice := func(control int, label, value string) {
+		if d.focus == control {
+			focus = len(lines)
+		}
+		// Narrow layouts wrap the label separately rather than clipping a
+		// choice's boundaries or hiding its selected value.
+		rendered := m.control(value, d.focus == control, true)
+		if ansi.StringWidth(rendered) > m.formValueWidth() {
+			lines = append(lines, m.styles.muted.Render(label), rendered)
+			if d.focus == control {
+				focus++
+			}
+		} else {
+			lines = append(lines, m.fieldPrefix(label)+rendered)
+		}
+	}
+	override := func() {
+		state := "Off"
+		if d.optionsExpanded {
+			state = "On"
+		}
+		choice(overrideControl, "Override", state)
+		if d.optionsExpanded {
+			input(len(d.inputs)-1, "Directory")
 		}
 	}
 	target := func() {
-		add("Exact worktree path:", m.styles.muted)
-		add(strconv.Quote(d.target.Path), m.styles.accent)
-		add("Branch: "+branchLabel(d.target), m.styles.normal)
+		add("Path", d.target.Path, m.styles.normal)
+		add("Ref", branchLabel(d.target), m.styles.normal)
+		var protected []string
 		if d.target.Main {
-			add("Protected: main worktree.", m.styles.danger)
+			protected = append(protected, "main")
 		}
 		if d.target.Current {
-			add("Protected: current worktree.", m.styles.danger)
+			protected = append(protected, "current")
 		}
 		if d.target.Locked {
-			add("Locked: "+strconv.Quote(d.target.LockReason), m.styles.danger)
+			protected = append(protected, "locked")
+		}
+		if len(protected) > 0 {
+			add("Protected", strings.Join(protected, ", "), m.styles.danger)
+		}
+		if d.target.Locked && d.target.LockReason != "" {
+			add("Lock", d.target.LockReason, m.styles.normal)
 		}
 	}
-	preview := func() {
+	preview := func(label string) {
 		switch {
 		case d.destinationLoading:
-			add("Destination: calculating the absolute path...", m.styles.accent)
+			add(label, "Calculating…", m.styles.muted)
 		case d.destinationError != "":
-			add("Destination: "+safeText(d.destinationError), m.styles.danger)
+			add("Path error", d.destinationError, m.styles.danger)
 		case d.destination != "":
-			add("Destination preview:", m.styles.muted)
-			add(strconv.Quote(d.destination), m.styles.accent)
+			add(label, d.destination, m.styles.normal)
 		default:
-			add("Destination preview appears after you enter a branch/ref or directory.", m.styles.muted)
+			add(label, "—", m.styles.muted)
 		}
 	}
 	switch d.kind {
 	case createDialog:
-		modes := []string{"New branch", "Existing branch", "Detached"}
-		for i := range modes {
-			if createMode(i) == d.mode {
-				modes[i] = m.styles.selected.Render("[" + modes[i] + "]")
-			}
+		mode := "(Branch) / Detached"
+		if d.mode == detachedMode {
+			mode = "Branch / (Detached)"
 		}
-		lines = append(lines, strings.Split(ansi.Wrap(strings.Join(modes, "  "), max(1, m.width), ""), "\n")...)
-		add("No fetch is performed. References are local or remote-tracking refs already present.", m.styles.muted)
-		if d.mode == newBranchMode {
-			input(0, "New branch name")
-			input(1, "Starting ref (blank means HEAD)")
-			input(2, "Destination (blank uses the generated path)")
+		choice(modeControl, "Mode", mode)
+		if d.mode == branchMode {
+			input(0, "Branch")
+			name := d.inputs[0].Value()
+			remote, track := d.remoteBranch()
+			existing, checkedOut := existingCheckout(m.items, name)
+			checkedOut = checkedOut && !track
+			action := "Existing / new"
+			switch {
+			case checkedOut:
+				action = "Select checkout"
+			case d.refsLoading:
+				action = "Checking…"
+			case d.refsError != "":
+				action = "Unknown"
+			case track && remote.LocalName == "":
+				action = "Remote unavailable"
+			case track && hasLocalBranch(d.refs, remote.LocalName):
+				action = "Local branch exists"
+			case track:
+				action = "Track remote"
+			case hasLocalBranch(d.refs, name):
+				action = "Checkout branch"
+			case name != "":
+				action = "Create branch"
+			}
+			add("Action", action, m.styles.normal)
+			if track {
+				add("Local", remote.LocalName, m.styles.normal)
+				add("Upstream", remote.Name, m.styles.normal)
+			}
+			if m.baseBranchVisible() {
+				input(1, "Base")
+			}
+			override()
+			if checkedOut {
+				add("Path", existing.Path, m.styles.normal)
+			} else {
+				preview("Path")
+			}
 		} else {
-			label := "Existing local branch"
-			if d.mode == detachedMode {
-				label = "Detached ref or commit (blank means HEAD)"
-			}
-			input(0, label)
-			input(1, "Destination (blank uses the generated path)")
+			input(0, "Ref")
+			add("Action", "Detached checkout", m.styles.normal)
+			override()
+			preview("Path")
 		}
-		preview()
-		if d.mode != detachedMode {
-			if item, ok := existingCheckout(m.items, d.inputs[0].Value()); ok {
-				add("Already checked out at "+strconv.Quote(item.Path)+". Submit to select that checkout instead.", m.styles.accent)
-			}
+		if d.optionsExpanded {
+			add("Path base", m.service.Directory, m.styles.normal)
 		}
-		add("Relative destinations start at "+strconv.Quote(m.service.Directory)+".", m.styles.muted)
 	case removeDialog, forceDialog:
-		if d.kind == forceDialog {
-			add("FORCE REMOVAL discards staged, unstaged, untracked and ignored local files. This cannot be undone by wt.", m.styles.danger)
-		} else {
-			add("Review before removal. Cancel is selected by default; the Git branch is retained.", m.styles.normal)
+		if !d.checking && d.status.Error == "" && d.status.Ignored > 0 {
+			files := "files"
+			if d.status.Ignored == 1 {
+				files = "file"
+			}
+			add("Warning", fmt.Sprintf("Removal deletes %d ignored %s", d.status.Ignored, files), m.styles.danger)
 		}
 		target()
-		if d.checking {
-			add("Reading fresh local status, including ignored files...", m.styles.accent)
-		} else if d.status.Error != "" {
-			add("Local status is unknown: "+safeText(d.status.Error), m.styles.danger)
-		} else if d.target.Missing || d.target.Bare {
-			add("There is no available checkout to inspect.", m.styles.muted)
-		} else {
-			style := m.styles.success
-			if d.status.Dirty() {
-				style = m.styles.danger
+		switch {
+		case d.checking:
+			add("Status", "Checking files…", m.styles.muted)
+		case d.status.Error != "":
+			add("Status", "Unknown; blocked", m.styles.danger)
+			if d.err == "" {
+				add("Error", d.status.Error, m.styles.danger)
 			}
-			add("Local files: "+localSummary(d.status), style)
+		case d.target.Missing || d.target.Bare:
+			add("Status", "No checkout", m.styles.muted)
+		default:
+			lines = append(lines, m.changesTable(d.status)...)
 			if d.status.Upstream != "" {
-				add(fmt.Sprintf("Upstream: %s | %d ahead, %d behind", safeText(d.status.Upstream), d.status.Ahead, d.status.Behind), m.styles.muted)
-			}
-			if d.status.Dirty() && d.kind == removeDialog {
-				add("Local files would be lost. Continue only to review a separate typed force confirmation.", m.styles.danger)
+				add("Upstream", fmt.Sprintf("%s  +%d -%d", d.status.Upstream, d.status.Ahead, d.status.Behind), m.styles.normal)
 			}
 		}
-		add("Main, current and locked worktrees cannot be removed, even with force.", m.styles.muted)
-		if d.kind == forceDialog {
-			input(0, "Type REMOVE exactly to authorize discarding these local files")
+		add("Guards", "Main/current/locked", m.styles.normal)
+		add("Branch", "Retained", m.styles.success)
+		if d.checking || d.status.Error != "" || !d.ready {
+			add("Files", "Removal unavailable", m.styles.muted)
+		} else if d.kind == forceDialog {
+			add("Files", "Discard all local", m.styles.danger)
+			add("Undo", "Unavailable in wt", m.styles.danger)
+			add("Required", "REMOVE (exact)", m.styles.danger)
+			input(0, "Confirm")
+		} else if d.status.Dirty() {
+			add("Files", "Retained until force", m.styles.danger)
+			add("Next", "Typed confirmation", m.styles.normal)
+		} else {
+			add("Files", "Removed with checkout", m.styles.danger)
 		}
 	case moveDialog:
 		target()
-		add("Git moves the linked checkout and its metadata together. The destination must not already exist.", m.styles.normal)
-		input(0, "New destination directory")
-		preview()
-		add("Relative destinations start at "+strconv.Quote(m.service.Directory)+".", m.styles.muted)
+		input(0, "To")
+		preview("Resolved")
+		add("Target", "New directory only", m.styles.normal)
+		add("Path base", m.service.Directory, m.styles.normal)
+		add("Files", "Retained", m.styles.success)
+		add("Branch", "Retained", m.styles.success)
 	case lockDialog:
 		target()
-		add("A lock protects this registration from pruning, moving and removal until explicitly unlocked.", m.styles.normal)
-		input(0, "Lock reason (optional)")
+		add("Blocks", "Prune, move, remove", m.styles.normal)
+		add("Files", "Retained", m.styles.success)
+		input(0, "Reason")
 	case unlockDialog:
 		target()
-		add("Unlocking removes its protection against pruning, moving and removal. It does not change local files.", m.styles.normal)
+		add("Protection", "Remove lock", m.styles.normal)
+		add("Scope", "Prune, move, remove", m.styles.normal)
+		add("Files", "Retained", m.styles.success)
+		add("Branch", "Retained", m.styles.success)
 	case pruneDialog:
-		add("Preview Git's stale worktree registrations. Applying prune removes metadata, not checkout directories. Locked registrations remain protected.", m.styles.normal)
-		if d.checking {
-			add("Running git worktree prune --dry-run...", m.styles.accent)
-		} else if strings.TrimSpace(d.preview) == "" && d.err == "" {
-			add("No stale worktree registrations.", m.styles.success)
-		} else if d.preview != "" {
-			add("Git dry-run output (control characters escaped):", m.styles.muted)
-			add(safeText(d.preview), m.styles.normal)
-			add("Apply only after reviewing this preview. Cancel is selected by default.", m.styles.danger)
+		lines = append(lines, m.pruneHeader()...)
+		switch {
+		case d.checking:
+			add("Status", "Checking Git…", m.styles.muted)
+		case d.err != "":
+			add("Status", "Preview failed", m.styles.danger)
+		default:
+			if prune, _ := m.pruneCounts(); prune == 0 {
+				add("Status", "No stale registrations", m.styles.success)
+			}
+			lines = append(lines, m.pruneRows()...)
 		}
 	case existingDialog:
-		add("This branch already has a registered worktree. Select its existing checkout rather than creating another one.", m.styles.normal)
+		add("Action", "Select checkout", m.styles.normal)
 		target()
+		add("Files", "Retained", m.styles.success)
+		add("Branch", "Retained", m.styles.success)
 		if err := selectionError(d.target); err != nil {
-			add(safeText(err.Error()), m.styles.danger)
+			add("Error", err.Error(), m.styles.danger)
 		} else if status, known := m.statuses[d.target.Path]; known {
 			if status.Error != "" {
-				add("Local status unavailable: "+safeText(status.Error), m.styles.danger)
+				add("Error", status.Error, m.styles.danger)
 			} else {
-				add("Local files: "+localSummary(status), m.styles.normal)
+				lines = append(lines, m.changesTable(status)...)
 			}
 		}
-		add("Cancel returns to the form. Selecting returns this absolute path to the caller.", m.styles.muted)
-	}
-	if len(d.inputs) > 0 && d.focus >= len(d.inputs) {
-		focus = len(lines) - 1
+		add("Cancel", "Back to form", m.styles.normal)
 	}
 	if d.err != "" {
-		lines = append(lines, "")
-		if d.followFocus {
+		if d.followFocus && (d.focus == cancelControl || d.focus == actionControl) {
 			focus = len(lines)
 		}
-		add("Error: "+safeText(d.err), m.styles.danger)
+		add("Error", d.err, m.styles.danger)
 	}
 	return lines, focus
 }
 
-func (m *model) refChoices() ([]string, int) {
+func (m *model) refChoices() []string {
 	d := m.dialog
-	var lines []string
 	if d.refsLoading {
-		lines = append(lines, m.wrapped("Loading refs... You can still type and move between fields.", m.styles.muted)...)
+		return m.field("Refs", "Loading…", m.styles.muted)
 	}
 	if d.refsError != "" {
-		lines = append(lines, m.wrapped("Ref loading failed: "+safeText(d.refsError)+". Manual ref entry is still available.", m.styles.danger)...)
+		return m.field("Refs error", d.refsError, m.styles.danger)
 	}
 	refs := d.matchingRefs()
 	if len(refs) == 0 {
-		lines = append(lines, m.styles.muted.Render("No matching refs. Type a ref; no network fetch is performed."))
-		return lines, -1
+		return m.field("Refs", "No matches", m.styles.muted)
 	}
+	start, end := m.refWindow(len(refs))
+	lines := m.field("Refs", fmt.Sprintf("%d-%d/%d  ↑↓", start+1, end, len(refs)), m.styles.muted)
+	for i := start; i < end; i++ {
+		ref := refs[i]
+		prefix, style := "│ ", m.styles.normal
+		if i == d.refIndex {
+			prefix, style = "> ", m.styles.selected
+		}
+		width := m.formValueWidth() - 2
+		kind := "local"
+		if ref.Remote {
+			kind = "remote"
+		} else if _, ok := existingCheckout(m.items, ref.Name); ok {
+			kind = "in use"
+		}
+		width -= 9
+		kind = " │ " + cell(kind, 6)
+		lines = append(lines, m.fieldPrefix("")+style.Render(prefix+cell(safeText(ref.Name), width)+kind))
+	}
+	return lines
+}
+
+func (m *model) refWindow(count int) (int, int) {
 	capacity := 3
 	if m.height >= 28 {
 		capacity = 5
 	}
-	start := min(max(0, d.refIndex-capacity/2), max(0, len(refs)-capacity))
-	end := min(len(refs), start+capacity)
-	lines = append(lines, m.styles.muted.Render(fmt.Sprintf("Refs %d-%d/%d (up/down choose, enter accepts):", start+1, end, len(refs))))
-	selected := -1
-	for i := start; i < end; i++ {
-		ref := refs[i]
-		prefix, style := "  ", m.styles.normal
-		if i == d.refIndex {
-			prefix, style, selected = "> ", m.styles.selected, len(lines)
-		}
-		label := safeText(ref.Name)
-		if ref.Remote {
-			label += " (remote)"
-		} else if _, ok := existingCheckout(m.items, ref.Name); ok {
-			label += " [checked out]"
-		}
-		lines = append(lines, style.Render(prefix+label))
-	}
-	return lines, selected
+	capacity = min(capacity, max(1, m.dialogCapacity()-2))
+	start := min(max(0, m.dialog.refIndex-capacity/2), max(0, count-capacity))
+	return start, min(count, start+capacity)
 }
 
 func (m *model) helpLines() []string {
-	sections := []string{
-		"BROWSE",
-		"j/k or arrows: move. Home/end or g/G: first/last. Page up/down or Ctrl+U/D: move a page. Status scans continue in the background.",
-		"/: edit the branch/path filter. Enter keeps the filter; Esc restores its previous value. Arrow keys can still move through matching worktrees while editing.",
-		"Enter: verify and select an available checkout. Bare or missing checkouts cannot be selected. q or Esc quits without selecting. Ctrl+C interrupts with cancellation.",
-		"r: refresh Git inventory and local status. ?: open or close this help.",
-		"ADD A WORKTREE (n)",
-		"Alt+1 creates a new branch; Alt+2 adds an existing local branch; Alt+3 checks out a detached ref or commit. Ctrl+left/right also changes mode.",
-		"New branches start at HEAD unless you edit the starting ref. Type to filter refs; up/down chooses a suggestion and Enter or Tab accepts it. No fetch is performed.",
-		"Tab/Shift+Tab moves between fields and action buttons. Enter advances a field or activates the focused button; Ctrl+S submits. Esc cancels without changing Git. q is ordinary text in a field.",
-		"Leave the destination blank for the generated absolute path shown in the preview, or edit it. Relative destinations are anchored to the repository directory supplied with -C. An already-checked-out branch offers its existing worktree instead.",
-		"SAFE OPERATIONS",
-		"d: inspect the exact path and fresh local status before removal. Cancel is the default. Dirty or ignored files require a second confirmation where you type REMOVE. The Git branch is retained.",
-		"Main, current and locked worktrees cannot be removed or moved. Unknown local status blocks removal, including force. Git rechecks protections when the operation runs.",
-		"m: move a linked checkout to an unused destination. l: lock with an optional reason, or review unlocking an existing lock.",
-		"p: preview stale registrations, then explicitly confirm pruning. A preview does not change Git. Locked registrations are protected; checkout directories are not deleted by prune.",
-		"In confirmation dialogs, Tab or left/right selects Cancel or the action, and Enter activates it. r rechecks removal status or prune previews. Page up/down scrolls long paths and details.",
-		"Mutations run asynchronously. While an operation is running, Ctrl+C interrupts; inspect Git state with r before retrying after interruption.",
-		"CURRENT-SHELL NAVIGATION",
-		"wt shell install enables wt switch to change your current shell directory. The UI itself returns a selected path; it never starts a subshell. UI output goes to stderr, while stdout contains only a selected absolute path.",
-		"Paths, refs, commit subjects, lock reasons and errors with control characters are escaped for display. The selected path is returned unchanged, not as its display representation.",
+	sections := []struct {
+		title string
+		rows  [][2]string
+	}{
+		{"BROWSE", [][2]string{
+			{"j/k, ↑/↓", "Previous / next"},
+			{"g/G, home/end", "First / last"},
+			{"pgup/dn, ^u/d", "Previous / next page"},
+			{"tab, shift+tab", "Cycle filter / list focus"},
+			{"/", "Focus branch / path filter"},
+			{"enter", "Select checkout"},
+			{"r", "Refresh"},
+			{"?", "Help"},
+			{"q, esc", "Quit; no selection"},
+			{"ctrl+c", "Interrupt"},
+		}},
+		{"FILTER", [][2]string{
+			{"↑/↓", "Move selection"},
+			{"enter", "Select highlighted checkout"},
+			{"tab, shift+tab", "Focus list; keep filter"},
+			{"esc", "Restore filter"},
+		}},
+		{"ADD", [][2]string{
+			{"n", "Local, remote, or new branch"},
+			{"Mode control", "Branch or detached checkout"},
+			{"Override control", "Enable / clear custom directory"},
+			{"↑/↓ in ref", "Highlight a suggestion; no fetch"},
+			{"enter with suggestion", "Accept suggestion; stay in input"},
+		}},
+		{"CONTROLS", [][2]string{
+			{"tab, shift+tab", "Next / previous control, never accept"},
+			{"enter on input", "Accept suggestion, else submit form"},
+			{"enter on control", "Activate focused choice / button"},
+			{"arrows", "List / suggestions / choice; text cursor"},
+			{"space on choice", "Toggle choice"},
+			{"[ ... ]", "Interactive control"},
+			{">[ ... ]", "Focused control"},
+			{"[- ... -]", "Disabled; cannot activate"},
+			{"Plain values", "Read-only information"},
+			{"pgup/dn", "Scroll dialog details"},
+			{"esc", "Back / cancel"},
+		}},
+		{"OPERATIONS", [][2]string{
+			{"d", "Review removal; branch retained"},
+			{"REMOVE", "Authorize local-file discard"},
+			{"Ignored files", "Warned, deleted without force"},
+			{"d / m", "Blocked: main, current, locked"},
+			{"m", "Move to unused path"},
+			{"l", "Lock / unlock"},
+			{"p", "Prune registrations only"},
+		}},
+		{"CONFIRM", [][2]string{
+			{"tab, shift+tab", "Cycle controls; Cancel before action"},
+			{"enter", "Activate; destructive default is Cancel"},
+			{"r", "Recheck removal / prune"},
+			{"pgup/dn", "Scroll details"},
+			{"esc", "Cancel"},
+		}},
+		{"HELP", [][2]string{
+			{"j/k, ↑/↓", "Scroll"},
+			{"pgup/dn, ^u/d", "Page"},
+			{"g/G, home/end", "First / last"},
+			{"?, q, esc", "Close help"},
+		}},
+		{"SHELL", [][2]string{
+			{"wt shell install", "Enable shell integration"},
+			{"wt / wt tui", "Current-shell cd with integration"},
+			{"wt switch", "Direct navigation"},
+			{"wt pick", "Path on stdout"},
+		}},
 	}
 	var lines []string
+	keyWidth := min(18, max(12, m.width/3))
+	widths := []int{keyWidth, max(1, m.width-keyWidth-3)}
 	for _, section := range sections {
-		style := m.styles.normal
-		if section == strings.ToUpper(section) {
-			if len(lines) > 0 {
-				lines = append(lines, "")
-			}
-			style = m.styles.accent
+		if len(lines) > 0 {
+			lines = append(lines, "")
 		}
-		lines = append(lines, m.wrapped(section, style)...)
+		lines = append(lines, m.section(section.title))
+		for _, line := range wrappedRow([]string{"KEY", "ACTION"}, widths) {
+			lines = append(lines, m.styles.muted.Render(line))
+		}
+		for _, row := range section.rows {
+			lines = append(lines, wrappedRow(row[:], widths)...)
+		}
 	}
 	return lines
 }
 
 func (m *model) helpView() string {
 	body := m.helpLines()
-	capacity := max(1, m.height-2)
+	hints := compactHelpHints
+	if m.width >= 54 {
+		hints = helpNavigationHints
+	}
+	footer := m.keyFooter(hints)
+	capacity := max(1, m.height-1-len(footer.lines))
 	offset := min(max(0, m.helpScroll), max(0, len(body)-capacity))
 	end := min(len(body), offset+capacity)
 	lines := []string{m.styles.title.Render("wt / Help")}
 	lines = append(lines, body[offset:end]...)
-	for len(lines) < m.height-1 {
+	for len(lines)+len(footer.lines) < m.height {
 		lines = append(lines, "")
 	}
-	lines = append(lines, m.styles.muted.Render(fmt.Sprintf("j/k or pgup/pgdown scroll (%d-%d/%d) | ?/q/esc closes", offset+1, end, len(body))))
-	return m.fitView(lines)
+	footer.lines[footer.divider] = m.footerRule(fmt.Sprintf("%d-%d/%d", offset+1, end, len(body)))
+	divider := len(lines) + footer.divider
+	lines = append(lines, footer.lines...)
+	return m.fitView(lines, divider)
 }

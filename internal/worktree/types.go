@@ -17,6 +17,17 @@ type Worktree struct {
 	Status      Status `json:"status"`
 }
 
+// PruneEntry describes a native prune candidate or a protected registration.
+// ID names its administrative directory; Path is empty when unrecoverable.
+type PruneEntry struct {
+	ID     string
+	Branch string
+	Path   string
+	Reason string
+	Prune  bool
+	Locked bool
+}
+
 type Status struct {
 	Staged    int    `json:"staged"`
 	Unstaged  int    `json:"unstaged"`
@@ -29,9 +40,12 @@ type Status struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func (s Status) Dirty() bool { return s.Staged+s.Unstaged+s.Untracked+s.Ignored > 0 }
+// Dirty reports staged, unstaged, or untracked changes, excluding ignored files.
+func (s Status) Dirty() bool { return s.Staged+s.Unstaged+s.Untracked > 0 }
 
 type Ref struct {
 	Name   string
 	Remote bool
+	// LocalName is the default local branch for a configured remote ref.
+	LocalName string
 }
