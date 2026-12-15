@@ -52,7 +52,11 @@ func TestTUINavigation(t *testing.T) {
 			if err != nil {
 				t.Skipf("%s unavailable", shell.program)
 			}
-			home := t.TempDir()
+			// The shells report long names; Windows may hand out an 8.3 one.
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			destination := filepath.Join(home, "selected worktree")
 			if err := os.Mkdir(destination, 0700); err != nil {
 				t.Fatal(err)
