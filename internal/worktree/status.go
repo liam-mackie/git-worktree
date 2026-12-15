@@ -155,9 +155,9 @@ func parseStatus(data []byte) (Status, string, error) {
 	if head == "" {
 		return status, head, errors.New("Git status did not report a HEAD state")
 	}
-	if status.Upstream != "" && !divergence && head != "(initial)" {
-		return status, head, fmt.Errorf("upstream %q is unavailable; ahead/behind cannot be determined", status.Upstream)
-	}
+	// Git names a configured upstream but omits its counts once the upstream
+	// branch is gone. That is a known state, and no reason to refuse removal.
+	status.Gone = status.Upstream != "" && !divergence && head != "(initial)"
 	return status, head, nil
 }
 

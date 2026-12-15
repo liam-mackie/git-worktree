@@ -90,7 +90,7 @@ func TestIgnoredFilesStayCleanAndAllowNormalRemoval(t *testing.T) {
 				status.Unstaged != tc.unstaged || status.Untracked != tc.untracked || status.Dirty() != dirty {
 				t.Fatalf("ignored files must stay counted without masking genuine changes: %+v", status)
 			}
-			err := s.Remove(ctx, checkout, false)
+			_, err := s.Remove(ctx, checkout, false, false)
 			if dirty {
 				if err == nil {
 					t.Fatal("removal without force must protect local changes")
@@ -107,7 +107,7 @@ func TestIgnoredFilesStayCleanAndAllowNormalRemoval(t *testing.T) {
 				if got := git(t, "-C", checkout, "show", ":tracked.txt"); got != wantIndex {
 					t.Fatalf("refused removal changed staged content: got %q, want %q", got, wantIndex)
 				}
-				if err := s.Remove(ctx, checkout, true); err != nil {
+				if _, err := s.Remove(ctx, checkout, true, false); err != nil {
 					t.Fatalf("explicit force must remove dirty checkout: %v", err)
 				}
 			} else if err != nil {

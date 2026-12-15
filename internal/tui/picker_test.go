@@ -31,6 +31,8 @@ func press(t *testing.T, m *picker, keys ...string) tea.Cmd {
 			msg = tea.KeyMsg{Type: tea.KeyEsc}
 		case "down":
 			msg = tea.KeyMsg{Type: tea.KeyDown}
+		case "ctrl+d":
+			msg = tea.KeyMsg{Type: tea.KeyCtrlD}
 		}
 		_, cmd = m.Update(msg)
 	}
@@ -111,6 +113,37 @@ func TestRemovalDefaultsToCancelAndNamesWhatIsLost(t *testing.T) {
 	press(t, m, "enter", "down")
 	if m.menu.kind != removeMenu || m.menu.index != 0 || m.menu.items[1].disabled == "" {
 		t.Fatal("removal must stay unavailable while the worktree's changes are unknown")
+	}
+}
+
+func TestCtrlDConfirmsRemovalAndPreselectsItOnlyOnceTheUpstreamIsGone(t *testing.T) {
+	merged := worktree.Worktree{Path: "/code/api.worktrees/merged", Branch: "merged"}
+	edited := worktree.Worktree{Path: "/code/api.worktrees/edited", Branch: "edited"}
+	active := worktree.Worktree{Path: "/code/api.worktrees/active", Branch: "active"}
+	m := loadedPicker([]worktree.Worktree{{Path: "/code/api", Branch: "main", Main: true, Current: true}, merged, edited, active}, nil, map[string]worktree.Status{
+		merged.Path: {Upstream: "origin/merged", Gone: true, Ignored: 3},
+		edited.Path: {Upstream: "origin/edited", Gone: true, Unstaged: 1},
+		active.Path: {Upstream: "origin/active"},
+	})
+	for filter, want := range map[string]string{"merged": "Remove", "edited": "Cancel", "active": "Cancel"} {
+		press(t, m, filter, "ctrl+d")
+		if m.menu == nil || m.menu.kind != removeMenu || m.target.Branch != filter {
+			t.Fatalf("Ctrl+D must open the removal of %s: %#v", filter, m.menu)
+		}
+		if got := m.menu.items[m.menu.index].label; !strings.HasPrefix(got, want) {
+			t.Fatalf("removal of %s opened on %q, want %q", filter, got, want)
+		}
+		// Deleting the branch is offered, never preselected, and only once its upstream is gone.
+		if offered := strings.HasSuffix(m.menu.items[len(m.menu.items)-1].label, "delete the branch"); offered != (filter != "active") {
+			t.Fatalf("removal of %s: deleting the branch offered = %v: %#v", filter, offered, m.menu.items)
+		}
+		if press(t, m, "esc"); m.menu != nil || m.input.Value() != filter {
+			t.Fatal("Esc must return to the filtered list")
+		}
+		press(t, m, "esc")
+	}
+	if press(t, m, "main", "ctrl+d"); m.menu != nil || !strings.Contains(m.problem, "main checkout") {
+		t.Fatalf("Ctrl+D on a protected worktree must say why it stays: %q", m.problem)
 	}
 }
 

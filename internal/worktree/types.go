@@ -23,10 +23,13 @@ type Status struct {
 	Untracked int    `json:"untracked"`
 	Ignored   int    `json:"ignored"`
 	Upstream  string `json:"upstream,omitempty"`
-	Ahead     int    `json:"ahead"`
-	Behind    int    `json:"behind"`
-	Subject   string `json:"subject,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// Gone reports an upstream whose branch no longer exists, which is what a
+	// merged pull request leaves behind once its branch is deleted and pruned.
+	Gone    bool   `json:"upstream_gone"`
+	Ahead   int    `json:"ahead"`
+	Behind  int    `json:"behind"`
+	Subject string `json:"subject,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // Dirty reports staged, unstaged, or untracked changes, excluding ignored files.

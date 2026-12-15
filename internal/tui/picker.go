@@ -15,7 +15,8 @@ import (
 
 // Typing always filters. Enter does the obvious thing with the highlighted row
 // (open a worktree, check out a branch, create a new one) and Tab opens that
-// row's options. Every option is a menu item, so there are no forms.
+// row's options. Every option is a menu item, so there are no forms. Ctrl+D is
+// the one shortcut: it goes straight to removing the highlighted worktree.
 
 type pickerMode uint8
 
@@ -268,6 +269,12 @@ func (m *picker) key(msg tea.KeyMsg) tea.Cmd {
 		return m.enter()
 	case "tab":
 		m.options()
+	case "ctrl+d":
+		if m.mode == browseMode {
+			m.remove()
+			break
+		}
+		fallthrough // elsewhere it edits the text being typed
 	default:
 		before := m.input.Value()
 		var cmd tea.Cmd
@@ -427,6 +434,48 @@ func (m *picker) options() {
 	}
 }
 
+// remove asks to remove the highlighted worktree without going through its options.
+func (m *picker) remove() {
+	if m.index >= len(m.rows) || m.rows[m.index].tree == nil {
+		return
+	}
+	tree := *m.rows[m.index].tree
+	if reason := pinned(tree); reason != "" {
+		m.problem = "Cannot remove " + branchLabel(tree) + ": " + reason
+		return
+	}
+	m.filter, m.target = m.input.Value(), tree
+	m.confirmRemoval(nil)
+}
+
+// confirmRemoval opens on Cancel unless removing is the expected answer: the
+// worktree has no uncommitted changes and its upstream branch was deleted, as
+// it is once a pull request is merged.
+func (m *picker) confirmRemoval(parent *optionMenu) {
+	index := 0
+	if status, known := m.statuses[m.target.Path]; known && status.Error == "" && status.Gone && changes(status) == 0 {
+		index = 1
+	}
+	m.openMenu(removeMenu, parent, index)
+}
+
+// pinned is why a worktree can be neither removed nor moved; empty when it can.
+func pinned(tree worktree.Worktree) string {
+	switch {
+	case tree.Main:
+		return "this is the main checkout"
+	case tree.Current:
+		return "you are in it"
+	case tree.Locked:
+		return "unlock it first"
+	case tree.Missing:
+		return "folder is missing"
+	case tree.Bare:
+		return "bare repository"
+	}
+	return ""
+}
+
 func (m *picker) open(tree worktree.Worktree) tea.Cmd {
 	if tree.Bare || tree.Missing {
 		m.problem = "Cannot open " + branchLabel(tree) + ": its folder is missing or it is a bare repository"
@@ -519,6 +568,8 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 			}
 			if upstream := safeText(status.Upstream); upstream != "" {
 				switch {
+				case status.Gone:
+					summary += " · " + upstream + " was deleted"
 				case status.Ahead > 0 && status.Behind > 0:
 					summary += fmt.Sprintf(" · %d ahead, %d behind %s", status.Ahead, status.Behind, upstream)
 				case status.Ahead > 0:
@@ -535,22 +586,12 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 		if tree.Locked {
 			menu.info = append(menu.info, m.styles.normal.Render("Locked "+safeText(tree.LockReason)))
 		}
-		unavailable, fixed := "", ""
+		unavailable, fixed := "", pinned(tree)
 		switch {
 		case tree.Bare:
-			unavailable, fixed = "bare repository", "bare repository"
+			unavailable = "bare repository"
 		case tree.Missing:
 			unavailable = "folder is missing"
-		}
-		switch {
-		case tree.Main:
-			fixed = "this is the main checkout"
-		case tree.Current:
-			fixed = "you are in it"
-		case tree.Locked:
-			fixed = "unlock it first"
-		case tree.Missing:
-			fixed = "folder is missing"
 		}
 		lock, locked := "Lock", "main checkout cannot be locked"
 		if tree.Locked {
@@ -561,7 +602,7 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 		}
 		menu.items = []menuItem{
 			{label: "Open", disabled: unavailable, run: func() tea.Cmd { return m.open(tree) }},
-			{label: "Remove…", disabled: fixed, run: func() tea.Cmd { m.openMenu(removeMenu, m.menu, 0); return nil }},
+			{label: "Remove…", disabled: fixed, run: func() tea.Cmd { m.confirmRemoval(m.menu); return nil }},
 			{label: "Move…", disabled: fixed, run: func() tea.Cmd {
 				m.mode = moveMode
 				m.borrowInput("", "new folder")
@@ -588,12 +629,19 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 	case removeMenu:
 		menu.crumbs = []string{branchLabel(tree), "Remove"}
 		menu.info = []string{m.styles.normal.Render("Deletes the folder " + m.short(tree.Path) + ".")}
-		if tree.Branch != "" {
+		// Only a branch whose upstream is gone can be deleted from here: its
+		// pull request is over, and nothing else says what became of it.
+		deletable := tree.Branch != "" && known && status.Error == "" && status.Gone
+		switch {
+		case deletable:
+			menu.info = append(menu.info, m.styles.normal.Render("The branch "+branchLabel(tree)+" is kept unless you delete it too."))
+		case tree.Branch != "":
 			menu.info = append(menu.info, m.styles.normal.Render("The branch "+branchLabel(tree)+" is kept."))
 		}
 		confirm := menuItem{label: "Remove", danger: true, run: func() tea.Cmd {
 			return m.act("Removing…", func(ctx context.Context) (string, string, error) {
-				return "", "Removed " + branchLabel(tree), service.Remove(ctx, tree.Path, dirty > 0)
+				_, err := service.Remove(ctx, tree.Path, dirty > 0, false)
+				return "", "Removed " + branchLabel(tree), err
 			})
 		}}
 		switch {
@@ -610,6 +658,15 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 			menu.info = append(menu.info, m.styles.danger.Render(plural(status.Ignored, "ignored file")+" will be deleted."))
 		}
 		menu.items = []menuItem{{label: "Cancel", run: func() tea.Cmd { m.menu = m.menu.parent; return nil }}, confirm}
+		if deletable {
+			menu.items = append(menu.items, menuItem{label: confirm.label + " and delete the branch", danger: true, run: func() tea.Cmd {
+				return m.act("Removing…", func(ctx context.Context) (string, string, error) {
+					_, err := service.Remove(ctx, tree.Path, dirty > 0, true)
+					// The commit is how an unpushed branch is brought back.
+					return "", "Removed " + branchLabel(tree) + " and deleted its branch (was " + shortHead(tree.Head) + ")", err
+				})
+			}})
+		}
 	case createMenu:
 		menu.crumbs = []string{"New worktree"}
 		menu.info = []string{m.styles.normal.Render("New branch " + safeText(m.branch))}
@@ -657,6 +714,9 @@ func (m *picker) state(tree worktree.Worktree) string {
 		}
 		if status.Behind > 0 {
 			parts = append(parts, fmt.Sprintf("↓%d", status.Behind))
+		}
+		if status.Gone {
+			parts = append(parts, "gone")
 		}
 	}
 	if tree.Locked {
@@ -792,7 +852,7 @@ func (m *picker) browseHint() string {
 	if m.index < len(m.rows) {
 		switch row := m.rows[m.index]; {
 		case row.tree != nil:
-			return "enter open · tab options · " + leave
+			return "enter open · tab options · ctrl+d remove · " + leave
 		case row.create:
 			return "enter create · tab options · " + leave
 		default:

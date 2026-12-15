@@ -145,13 +145,13 @@ func TestPathTemplatePlacesAndCleansUpNestedWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Remove(ctx, old, false); err != nil {
+	if _, err := s.Remove(ctx, old, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(current); err != nil {
 		t.Fatalf("removing one release disturbed its sibling: %v", err)
 	}
-	if err := s.Remove(ctx, current, false); err != nil {
+	if _, err := s.Remove(ctx, current, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(r.root, "trees", "api", "release")); !os.IsNotExist(err) {

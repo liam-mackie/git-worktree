@@ -12,6 +12,8 @@ wt ships as a single binary and needs Git 2.31 or newer.
 
 Tab opens the options for whichever row is highlighted. On a worktree that means open, remove, move and lock. On a branch you're about to create, it's where you choose what to start from.
 
+Ctrl+D on a worktree skips the options and asks whether to remove it. A worktree whose remote branch has been deleted, which is how a merged pull request ends up, shows as `gone`. If it has no uncommitted changes, Remove is already highlighted, so Ctrl+D then Enter clears it out. One row further down removes the worktree and deletes its local branch too.
+
 <img src="docs/options.png" alt="The options for one worktree: open, remove, move and lock" width="720">
 
 <img src="docs/create.png" alt="Creating a new worktree from a chosen base branch" width="720">
@@ -42,7 +44,12 @@ wt switch feature/login              go straight to a worktree
 wt new feature/billing --from main   create a branch and its worktree
 wt list                              print every worktree and its state
 wt remove feature/login              delete a worktree, keep the branch
+wt rm --gone                         delete every worktree whose remote branch was deleted
 ```
+
+`wt rm --gone` doesn't fetch, so run `git fetch --prune` first. It leaves alone any worktree with uncommitted changes and tells you which.
+
+Add `--delete-branch` to either form to delete the local branch as well. A branch whose remote branch was deleted goes unconditionally, unpushed commits included. Any other branch goes only if Git considers it merged. wt prints the commit each deleted branch pointed at, so `git branch <name> <commit>` brings one back.
 
 `wt --help` lists the rest.
 

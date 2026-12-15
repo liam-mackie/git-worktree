@@ -140,11 +140,60 @@ func protectedWorktree(tree Worktree, action string) error {
 	return nil
 }
 
-func (s *Service) Remove(ctx context.Context, target string, force bool) error {
+// Remove removes a linked worktree and, when asked, deletes its branch as
+// well. The worktree it resolved is returned so a caller can report the
+// deleted branch's last commit.
+func (s *Service) Remove(ctx context.Context, target string, force, deleteBranch bool) (Worktree, error) {
 	tree, err := s.Resolve(ctx, target)
 	if err != nil {
-		return err
+		return Worktree{}, err
 	}
+	return tree, s.remove(ctx, tree, force, deleteBranch)
+}
+
+// Removal is one worktree's outcome in RemoveGone.
+type Removal struct {
+	Worktree Worktree
+	Err      error // why it, or its branch, was kept; nil once removal is complete
+}
+
+// RemoveGone removes every linked worktree whose branch tracks an upstream
+// that no longer exists, each under Remove's own protections. Nothing is
+// fetched, so only upstreams already pruned from this repository count.
+func (s *Service) RemoveGone(ctx context.Context, force, deleteBranch bool) ([]Removal, error) {
+	output, err := runGit(ctx, s.Directory, false, "for-each-ref", "--format=%(refname)%00%(upstream:track,nobracket)", "refs/heads/")
+	if err != nil {
+		return nil, err
+	}
+	gone := make(map[string]bool)
+	for line := range strings.Lines(string(output)) {
+		name, track, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "\x00")
+		if !ok {
+			return nil, errors.New("Git returned invalid branch tracking data")
+		}
+		if track == "gone" {
+			gone[strings.TrimPrefix(name, "refs/heads/")] = true
+		}
+	}
+	trees, err := s.Inventory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var removals []Removal
+	for _, tree := range trees {
+		// The main checkout can never be removed, so it is not reported as kept.
+		if tree.Main || tree.Bare || !gone[tree.Branch] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return removals, err
+		}
+		removals = append(removals, Removal{Worktree: tree, Err: s.remove(ctx, tree, force, deleteBranch)})
+	}
+	return removals, nil
+}
+
+func (s *Service) remove(ctx context.Context, tree Worktree, force, deleteBranch bool) error {
 	if err := protectedWorktree(tree, "remove"); err != nil {
 		return err
 	}
@@ -179,6 +228,19 @@ func (s *Service) Remove(ctx context.Context, target string, force bool) error {
 			if os.Remove(parent) != nil {
 				break
 			}
+		}
+	}
+	if deleteBranch && tree.Branch != "" {
+		// Git deletes a branch only once its upstream, or else HEAD, contains
+		// it. A deleted upstream can vouch for nothing, and a squash merge
+		// leaves the branch outside every other one, so there the deletion is
+		// forced. Anywhere else Git's own check decides.
+		mode := "-d"
+		if status.Gone {
+			mode = "-D"
+		}
+		if _, err := runGit(ctx, s.Directory, false, "branch", mode, "--", tree.Branch); err != nil {
+			return fmt.Errorf("removed worktree %q, but kept its branch %q: %w", tree.Path, tree.Branch, err)
 		}
 	}
 	return nil

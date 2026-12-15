@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -213,17 +214,71 @@ After activation, Enter in wt or wt tui changes your shell's directory. Use wt s
 	add.Flags().StringVar(&addPath, "path", "", "Destination directory instead of the generated path")
 	add.Flags().BoolVar(&detached, "detach", false, "Check out a commit without attaching a branch")
 	root.AddCommand(add)
-	var force bool
-	remove := &cobra.Command{Use: "remove <branch-or-path>", Short: "Remove a linked worktree, retaining its branch", Args: cobra.ExactArgs(1),
-		Long: "Remove a linked worktree, retaining its branch.\n\nIgnored files are deleted during normal removal. Staged, unstaged, and nonignored untracked changes require --force to discard.",
+	var force, gone, deleteBranch bool
+	remove := &cobra.Command{Use: "remove <branch-or-path>...", Aliases: []string{"rm"}, Short: "Remove linked worktrees, retaining their branches",
+		Long: "Remove linked worktrees, retaining their branches.\n\nIgnored files are deleted during normal removal. Staged, unstaged, and nonignored untracked changes require --force to discard.\n\n" +
+			"--gone removes every worktree whose branch tracks a remote branch that no longer exists, which is what a merged pull request leaves behind once its branch is deleted.\n" +
+			"No fetch is performed, so run 'git fetch --prune' first. wt list marks these worktrees \"upstream gone\".\n\n" +
+			"--delete-branch also deletes each removed worktree's local branch. A branch whose remote branch was deleted is deleted unconditionally, including any commits that were never pushed;\n" +
+			"any other branch only when Git considers it merged. The deleted commit is printed, and 'git branch <name> <commit>' restores it.",
+		Example: "  wt rm feature/login feature/billing\n  git fetch --prune && wt rm --gone --delete-branch",
+		Args: func(_ *cobra.Command, args []string) error {
+			switch {
+			case gone && len(args) > 0:
+				return errors.New("--gone selects the worktrees itself; leave out the branches and paths")
+			case !gone && len(args) == 0:
+				return errors.New("name the branches or paths to remove, or use --gone for every worktree whose remote branch was deleted")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := open(cmd)
 			if err != nil {
 				return err
 			}
-			return s.Remove(cmd.Context(), args[0], force)
+			var kept []error
+			deleted := func(tree worktree.Worktree) error {
+				if !deleteBranch || tree.Branch == "" {
+					return nil
+				}
+				_, err := fmt.Fprintf(out, "Deleted branch %s (was %s)\n", printable(tree.Branch), shortHead(tree.Head))
+				return err
+			}
+			if !gone {
+				for _, target := range args {
+					tree, err := s.Remove(cmd.Context(), target, force, deleteBranch)
+					if err == nil {
+						err = deleted(tree)
+					}
+					kept = append(kept, err)
+				}
+				return errors.Join(kept...)
+			}
+			removals, err := s.RemoveGone(cmd.Context(), force, deleteBranch)
+			for _, removal := range removals {
+				if removal.Err != nil {
+					kept = append(kept, removal.Err)
+					continue
+				}
+				if _, err := fmt.Fprintln(out, "Removed", printable(removal.Worktree.Branch)); err != nil {
+					return err
+				}
+				if err := deleted(removal.Worktree); err != nil {
+					return err
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if len(removals) == 0 {
+				_, err = fmt.Fprintln(out, "No worktree's remote branch has been deleted.")
+				return err
+			}
+			return errors.Join(kept...)
 		}}
 	remove.Flags().BoolVar(&force, "force", false, "Discard staged, unstaged, and nonignored untracked changes; never overrides locks or main/current protection")
+	remove.Flags().BoolVar(&gone, "gone", false, "Remove every worktree whose remote branch was deleted (no fetch is performed)")
+	remove.Flags().BoolVar(&deleteBranch, "delete-branch", false, "Also delete the local branch: always when its remote branch was deleted, otherwise only when merged")
 	root.AddCommand(remove)
 	root.AddCommand(&cobra.Command{Use: "move <branch-or-path> <destination>", Short: "Move a linked worktree using Git", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -361,6 +416,9 @@ func printList(out io.Writer, trees []worktree.Worktree) error {
 			state = append(state, fmt.Sprintf("%d staged, %d unstaged, %d untracked, %d ignored", tree.Status.Staged, tree.Status.Unstaged, tree.Status.Untracked, tree.Status.Ignored))
 		default:
 			state = append(state, "clean")
+		}
+		if tree.Status.Gone {
+			state = append(state, "upstream gone")
 		}
 		if tree.Main {
 			state = append(state, "main")
