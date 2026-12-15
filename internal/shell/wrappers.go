@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -18,18 +19,24 @@ func Detect() string {
 			return candidate.shell
 		}
 	}
-	if name, err := shellName(filepath.Base(os.Getenv("SHELL"))); err == nil {
+	// MSYS hands SHELL to native programs as a Windows path to bash.exe.
+	if name, err := shellName(strings.TrimSuffix(filepath.Base(os.Getenv("SHELL")), ".exe")); err == nil {
 		return name
+	}
+	if runtime.GOOS == "windows" {
+		return "powershell"
 	}
 	return "bash"
 }
 
 func shellName(name string) (string, error) {
 	switch name {
-	case "bash", "zsh", "fish":
+	case "bash", "zsh", "fish", "powershell":
 		return name, nil
+	case "pwsh":
+		return "powershell", nil
 	default:
-		return "", fmt.Errorf("unsupported shell %q; choose bash, zsh, or fish (with --shell for installation commands)", name)
+		return "", fmt.Errorf("unsupported shell %q; choose bash, zsh, fish, or powershell (with --shell for installation commands)", name)
 	}
 }
 
@@ -45,6 +52,9 @@ func Init(name, executable string) (string, error) {
 	if name == "fish" {
 		return strings.ReplaceAll(fishWrapper+"\ncommand __WT_EXECUTABLE__ completion fish | source\n", "__WT_EXECUTABLE__", quote(name, executable)), nil
 	}
+	if name == "powershell" {
+		return strings.ReplaceAll(powerShellWrapper+"& __WT_EXECUTABLE__ completion powershell | Out-String | Invoke-Expression\n", "__WT_EXECUTABLE__", quote(name, executable)), nil
+	}
 	emulate, index := "", "0"
 	completion := bashCompletion
 	if name == "zsh" {
@@ -59,8 +69,26 @@ func Init(name, executable string) (string, error) {
 }
 
 func quote(name, value string) string {
-	if name == "fish" {
+	switch name {
+	case "fish":
 		return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(value) + "'"
+	case "powershell":
+		// Windows PowerShell reads a profile without a byte-order mark in the
+		// ANSI code page, so everything outside printable ASCII is spelled out.
+		var literal strings.Builder
+		literal.WriteString("('")
+		for _, char := range value {
+			switch {
+			case char == '\'':
+				literal.WriteString("''")
+			case char >= ' ' && char <= '~':
+				literal.WriteRune(char)
+			default:
+				fmt.Fprintf(&literal, "' + [char]::ConvertFromUtf32(%d) + '", char)
+			}
+		}
+		literal.WriteString("')")
+		return literal.String()
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
@@ -167,6 +195,59 @@ const fishWrapper = `function wt --description 'Manage and navigate Git worktree
     end
     return 0
 end
+`
+
+// Compatible with Windows PowerShell 5.1 as well as PowerShell 7+. A function
+// takes precedence over an application of the same name on PATH.
+const powerShellWrapper = `function wt {
+    $wtExecutable = __WT_EXECUTABLE__
+    $wtCommand = ''
+    $wtIndex = 0
+    $wtSkip = $false
+    foreach ($wtArgument in $args) {
+        if ($wtSkip) {
+            $wtSkip = $false
+        } elseif ("$wtArgument" -cin '-C', '--directory') {
+            $wtSkip = $true
+        } elseif ("$wtArgument" -clike '-C?*' -or "$wtArgument" -clike '--directory=*') {
+        } elseif ("$wtArgument" -ceq 'switch') {
+            $wtCommand = '__switch'
+            break
+        } elseif ("$wtArgument" -ceq 'tui') {
+            $wtCommand = '__tui'
+            break
+        } else {
+            break
+        }
+        $wtIndex++
+    }
+    if (-not $wtCommand -and $wtIndex -eq $args.Count -and -not $wtSkip -and
+        $MyInvocation.PipelineLength -eq 1 -and
+        -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+        $wtCommand = '__tui'
+    }
+    if (-not $wtCommand) {
+        & $wtExecutable @args
+        return
+    }
+    $wtArguments = @($args)
+    if ($wtIndex -lt $wtArguments.Count) {
+        $wtArguments[$wtIndex] = $wtCommand
+    } else {
+        $wtArguments += $wtCommand
+    }
+    # wt writes UTF-8, but Windows decodes captured output in the console code page.
+    $wtEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $wtPath = @(& $wtExecutable @wtArguments) -join [char]10
+    } finally {
+        [Console]::OutputEncoding = $wtEncoding
+    }
+    if ($LASTEXITCODE -eq 0 -and $wtPath) {
+        Set-Location -LiteralPath $wtPath
+    }
+}
 `
 
 const bashCompletion = `

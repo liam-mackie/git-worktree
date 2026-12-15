@@ -1,4 +1,4 @@
-module github.com/liammackie/git-worktree
+module github.com/liam-mackie/git-worktree
 
 go 1.26.0
 

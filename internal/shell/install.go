@@ -2,11 +2,15 @@ package shell
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -25,6 +29,7 @@ type configFile struct {
 	blocks       []block
 	required     bool
 	role         string
+	warning      string
 }
 
 type fileChange struct {
@@ -38,6 +43,10 @@ type fileChange struct {
 
 // Install explicitly updates shell configuration, not the calling shell process.
 func Install(name, executable string) (string, error) {
+	name, err := shellName(name)
+	if err != nil {
+		return "", err
+	}
 	definition, err := Init(name, executable)
 	if err != nil {
 		return "", err
@@ -92,12 +101,18 @@ func Install(name, executable string) (string, error) {
 	for _, file := range files {
 		if file.required {
 			fmt.Fprintf(&result, "  %s: %s\n", file.role, placement(file))
+			result.WriteString(file.warning)
 		}
 	}
 	if name == "bash" {
 		result.WriteString("Bash completions require bash-completion 1.3+; standard installation paths are loaded automatically.\n")
 	}
-	fmt.Fprintf(&result, "Activate in your %s session by running (not performed automatically):\n  source %s", name, quote(name, files[0].path))
+	activate := "source " + quote(name, files[0].path)
+	if name == "powershell" {
+		// Each edition resolves this to the profile reported for it above.
+		activate = ". $PROFILE.CurrentUserAllHosts"
+	}
+	fmt.Fprintf(&result, "Activate in your %s session by running (not performed automatically):\n  %s", name, activate)
 	return result.String(), nil
 }
 
@@ -125,6 +140,7 @@ func Status(name string) (string, error) {
 			state = "unmanaged file; installation will not overwrite it"
 		}
 		fmt.Fprintf(&result, "  %s (%s): %s\n", placement(file), file.role, state)
+		result.WriteString(file.warning)
 	}
 	result.WriteString("Current-shell activation cannot be inspected from this process.")
 	return result.String(), nil
@@ -168,12 +184,17 @@ func Uninstall(name string) (string, error) {
 		deactivate = "unfunction wt; compdef -d wt"
 	case "fish":
 		deactivate = "functions --erase wt; complete --erase --command wt"
+	case "powershell":
+		deactivate = "Remove-Item Function:wt"
 	}
 	fmt.Fprintf(&result, "Existing shell sessions are unchanged. Start a new shell, or disable navigation and completions in your %s session with:\n  %s", name, deactivate)
 	return result.String(), nil
 }
 
 func configuration(name string) ([]*configFile, error) {
+	if name == "powershell" {
+		return powerShellConfiguration()
+	}
 	var directory string
 	var names []string
 	switch name {
@@ -191,7 +212,7 @@ func configuration(name string) ([]*configFile, error) {
 		names = []string{filepath.Join("fish", "conf.d", "wt.fish")}
 	}
 	if directory == "" {
-		home, err := os.UserHomeDir()
+		home, err := homeDirectory()
 		if err != nil {
 			return nil, fmt.Errorf("locate shell configuration: %w", err)
 		}
@@ -202,13 +223,9 @@ func configuration(name string) ([]*configFile, error) {
 	}
 	var files []*configFile
 	for _, base := range names {
-		file, err := readConfig(filepath.Join(directory, base))
+		file, err := managedConfig(filepath.Join(directory, base))
 		if err != nil {
 			return nil, err
-		}
-		file.blocks, err = managedBlocks(file.content)
-		if err != nil {
-			return nil, fmt.Errorf("refusing to modify %q: %w", file.path, err)
 		}
 		files = append(files, file)
 	}
@@ -230,6 +247,77 @@ func configuration(name string) ([]*configFile, error) {
 		}
 		files[active].required = true
 		files[active].role = "active login profile"
+	}
+	return files, nil
+}
+
+// MSYS and Cygwin shells read their startup files from HOME, which need not be
+// the Windows profile directory that os.UserHomeDir reports.
+func homeDirectory() (string, error) {
+	if home := os.Getenv("HOME"); runtime.GOOS == "windows" && filepath.IsAbs(home) {
+		return home, nil
+	}
+	return os.UserHomeDir()
+}
+
+func managedConfig(path string) (*configFile, error) {
+	file, err := readConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	file.blocks, err = managedBlocks(file.content)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to modify %q: %w", file.path, err)
+	}
+	return file, nil
+}
+
+// Every installed edition reports its own profile: Documents can be redirected,
+// and Windows PowerShell and PowerShell 7+ do not share a profile directory.
+func powerShellConfiguration() ([]*configFile, error) {
+	const query = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; " +
+		"[Console]::Out.Write($PROFILE.CurrentUserAllHosts + [char]0 + (Get-ExecutionPolicy))"
+	var files []*configFile
+	for _, edition := range []struct{ program, role string }{
+		{"pwsh", "PowerShell profile"},
+		{"powershell", "Windows PowerShell profile"},
+	} {
+		program, err := exec.LookPath(edition.program)
+		if err != nil {
+			continue
+		}
+		cmd := exec.Command(program, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", query)
+		// One edition cannot load the modules on a PSModulePath inherited from
+		// the other; without the variable each computes its own default.
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			key, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(key, "PSModulePath")
+		})
+		output, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("ask %s for its profile path: %w", edition.program, err)
+		}
+		path, policy, ok := strings.Cut(strings.TrimPrefix(string(output), "\ufeff"), "\x00")
+		if !ok || !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("%s reported an invalid profile path %q", edition.program, output)
+		}
+		file, err := managedConfig(path)
+		if err != nil {
+			return nil, err
+		}
+		// Windows PowerShell's redirection operators create UTF-16 files, where
+		// the markers are invisible and an appended UTF-8 block would be garbage.
+		if bytes.HasPrefix(file.content, []byte{0xff, 0xfe}) || bytes.HasPrefix(file.content, []byte{0xfe, 0xff}) {
+			return nil, fmt.Errorf("refusing to modify UTF-16 profile %q; save it as UTF-8, or load 'wt shell init powershell' from it manually", file.path)
+		}
+		file.required, file.role = true, edition.role
+		if policy == "Restricted" || policy == "AllSigned" {
+			file.warning = fmt.Sprintf("    The %s execution policy stops this profile from loading; allow it with:\n      Set-ExecutionPolicy -Scope CurrentUser RemoteSigned\n", policy)
+		}
+		files = append(files, file)
+	}
+	if len(files) == 0 {
+		return nil, errors.New("neither pwsh nor powershell is on PATH; load 'wt shell init powershell' from your profile manually")
 	}
 	return files, nil
 }

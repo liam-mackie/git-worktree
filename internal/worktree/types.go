@@ -17,17 +17,6 @@ type Worktree struct {
 	Status      Status `json:"status"`
 }
 
-// PruneEntry describes a native prune candidate or a protected registration.
-// ID names its administrative directory; Path is empty when unrecoverable.
-type PruneEntry struct {
-	ID     string
-	Branch string
-	Path   string
-	Reason string
-	Prune  bool
-	Locked bool
-}
-
 type Status struct {
 	Staged    int    `json:"staged"`
 	Unstaged  int    `json:"unstaged"`

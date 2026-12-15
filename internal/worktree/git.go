@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 )
 
@@ -54,6 +55,10 @@ func gitEnvironment() []string {
 	environment := make([]string, 0, len(inherited)+3)
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			// Windows environment names are case-insensitive.
+			key = strings.ToUpper(key)
+		}
 		switch key {
 		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",

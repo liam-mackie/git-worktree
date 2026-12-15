@@ -116,23 +116,6 @@ func directoryContains(directory, path string) bool {
 	}
 }
 
-// Destination previews exactly the path used by Create and Add. Neither parent
-// directories nor branches are created by this method.
-func (s *Service) Destination(ctx context.Context, ref, path string, detach bool) (string, error) {
-	if detach {
-		if err := revisionInput(ref); err != nil {
-			return "", err
-		}
-	} else {
-		var err error
-		ref, err = s.branchName(ctx, ref)
-		if err != nil {
-			return "", err
-		}
-	}
-	return s.destination(ctx, ref, path)
-}
-
 func (s *Service) destination(ctx context.Context, ref, path string) (string, error) {
 	if path == "" {
 		name, err := directorySlug(ref)
@@ -156,7 +139,8 @@ func directorySlug(ref string) (string, error) {
 		}
 	}
 	slug := strings.Trim(name.String(), ".-")
-	if slug == "" {
+	// Windows reserves device names such as NUL and COM1 in every directory.
+	if slug == "" || !filepath.IsLocal(slug) {
 		return "", fmt.Errorf("cannot generate a safe directory name for %q; specify --path", ref)
 	}
 	return slug, nil

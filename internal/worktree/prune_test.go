@@ -6,10 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestPrunePreviewMatchesCleanup(t *testing.T) {
+func TestPruneForgetsOnlyStaleRegistrations(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("Git unavailable")
 	}
@@ -56,36 +57,16 @@ func TestPrunePreviewMatchesCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Git can prune malformed registrations which worktree list does not show.
-	// The unusual ID also prevents treating each output line as a separate row.
-	orphanID := "orphan: registration\ncontinued"
-	orphan := filepath.Join(s.commonDir, "worktrees", orphanID)
+	orphan := filepath.Join(s.commonDir, "worktrees", "orphan")
 	if err := os.Mkdir(orphan, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(orphan, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := s.PrunePreview(context.Background())
+	preview, err := s.Prune(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundDeleted, foundLocked, foundOrphan bool
-	pruning := 0
-	for _, entry := range entries {
-		if entry.Prune {
-			pruning++
-		}
-		switch {
-		case entry.Path == deleted:
-			foundDeleted = entry.Prune && !entry.Locked && entry.Branch == "deleted"
-		case entry.Path == locked:
-			foundLocked = !entry.Prune && entry.Locked
-		case entry.ID == orphanID:
-			foundOrphan = entry.Prune
-		}
-	}
-	if !foundDeleted || !foundLocked || !foundOrphan || pruning != 2 {
-		t.Fatalf("preview must show exactly the native cleanup candidates and protected checkout: %#v", entries)
+	if strings.Count(preview, "Removing worktrees/") != 2 || !strings.Contains(preview, "worktrees/orphan") {
+		t.Fatalf("preview must list exactly the deleted and malformed registrations: %q", preview)
 	}
 	if _, err := os.Stat(orphan); err != nil {
 		t.Fatalf("preview mutated registration: %v", err)
@@ -96,14 +77,8 @@ func TestPrunePreviewMatchesCleanup(t *testing.T) {
 	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("malformed registration was not pruned: %v", err)
 	}
-	entries, err = s.PrunePreview(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if entry.Prune {
-			t.Fatalf("cleanup left a prune candidate: %#v", entry)
-		}
+	if preview, err := s.Prune(context.Background(), false); err != nil || preview != "" {
+		t.Fatalf("cleanup left a prune candidate: %q, %v", preview, err)
 	}
 	if tree, err := s.Resolve(context.Background(), "locked"); err != nil || !tree.Locked {
 		t.Fatalf("prune removed the locked registration: %#v, %v", tree, err)

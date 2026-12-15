@@ -8,13 +8,16 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/liammackie/git-worktree/internal/cli"
+	"github.com/liam-mackie/git-worktree/internal/cli"
 )
+
+// version is stamped by the release build.
+var version = "dev"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := cli.Execute(ctx); err != nil {
+	if err := cli.Execute(ctx, version); err != nil {
 		if errors.Is(err, context.Canceled) {
 			os.Exit(130)
 		}

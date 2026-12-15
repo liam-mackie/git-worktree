@@ -11,16 +11,18 @@ import (
 	"text/tabwriter"
 	"unicode"
 
-	"github.com/liammackie/git-worktree/internal/shell"
-	"github.com/liammackie/git-worktree/internal/tui"
-	"github.com/liammackie/git-worktree/internal/worktree"
+	"github.com/liam-mackie/git-worktree/internal/shell"
+	"github.com/liam-mackie/git-worktree/internal/tui"
+	"github.com/liam-mackie/git-worktree/internal/worktree"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
 
 // Execute runs wt. Navigation help and diagnostics never contaminate captured paths.
-func Execute(ctx context.Context) error {
-	return command(os.Stdout, os.Stderr).ExecuteContext(ctx)
+func Execute(ctx context.Context, version string) error {
+	root := command(os.Stdout, os.Stderr)
+	root.Version = version
+	return root.ExecuteContext(ctx)
 }
 
 func command(out, errOut io.Writer) *cobra.Command {
@@ -232,7 +234,7 @@ func command(out, errOut io.Writer) *cobra.Command {
 
 func shellCommand(out io.Writer) *cobra.Command {
 	cmd := &cobra.Command{Use: "shell", Short: "Install current-shell navigation and completions", Args: cobra.NoArgs}
-	init := &cobra.Command{Use: "init <bash|zsh|fish>", Short: "Print navigation and completion initialization code", Args: cobra.ExactArgs(1),
+	init := &cobra.Command{Use: "init <bash|zsh|fish|powershell>", Short: "Print navigation and completion initialization code", Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			executable, err := os.Executable()
 			if err != nil {
@@ -278,7 +280,7 @@ func shellCommand(out io.Writer) *cobra.Command {
 				_, err = fmt.Fprintln(out, strings.TrimRight(text, "\n"))
 				return err
 			}}
-		sub.Flags().StringVar(&selectedShell, "shell", "", "Shell to configure: bash, zsh or fish (default: detected shell)")
+		sub.Flags().StringVar(&selectedShell, "shell", "", "Shell to configure: bash, zsh, fish or powershell (default: detected shell)")
 		cmd.AddCommand(sub)
 	}
 	return cmd
