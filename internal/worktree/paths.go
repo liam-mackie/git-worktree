@@ -118,11 +118,10 @@ func directoryContains(directory, path string) bool {
 
 func (s *Service) destination(ctx context.Context, ref, path string) (string, error) {
 	if path == "" {
-		name, err := directorySlug(ref)
-		if err != nil {
+		var err error
+		if path, err = s.PlannedPath(ref); err != nil {
 			return "", err
 		}
-		path = filepath.Join(s.Root, name)
 	}
 	return s.availableDestination(ctx, path)
 }

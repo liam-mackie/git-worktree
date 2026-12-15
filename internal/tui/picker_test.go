@@ -2,14 +2,19 @@ package tui
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/liam-mackie/git-worktree/internal/worktree"
+	"github.com/muesli/termenv"
 )
 
 func press(t *testing.T, m *picker, keys ...string) tea.Cmd {
@@ -32,8 +37,15 @@ func press(t *testing.T, m *picker, keys ...string) tea.Cmd {
 	return cmd
 }
 
+// Colours are forced on: the tests must see what a terminal would.
+func testStyles() styles {
+	renderer := lipgloss.NewRenderer(io.Discard)
+	renderer.SetColorProfile(termenv.TrueColor)
+	return newStyles(renderer)
+}
+
 func loadedPicker(trees []worktree.Worktree, refs []worktree.Ref, statuses map[string]worktree.Status) *picker {
-	m := newPicker(context.Background(), &worktree.Service{Directory: "/code/api", MainPath: "/code/api", Root: "/code/api.worktrees"})
+	m := newPicker(context.Background(), &worktree.Service{Directory: "/code/api", MainPath: "/code/api"}, testStyles())
 	m.Update(loadedMsg{load: m.load, trees: trees, refs: refs})
 	for path, status := range statuses {
 		m.statuses[path] = status
@@ -155,6 +167,8 @@ func TestCreateFromChosenBaseAndDiscardingRemoval(t *testing.T) {
 		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "0",
 		"GIT_AUTHOR_NAME": "wt test", "GIT_AUTHOR_EMAIL": "wt@example.invalid",
 		"GIT_COMMITTER_NAME": "wt test", "GIT_COMMITTER_EMAIL": "wt@example.invalid",
+		// The developer's own settings must not reach the test.
+		"XDG_CONFIG_HOME": t.TempDir(), "AppData": t.TempDir(),
 	} {
 		t.Setenv(name, value)
 	}
@@ -203,7 +217,7 @@ func TestCreateFromChosenBaseAndDiscardingRemoval(t *testing.T) {
 		return false
 	}
 	start := func() {
-		m = newPicker(context.Background(), service)
+		m = newPicker(context.Background(), service, testStyles())
 		settle(m.Init())
 	}
 
@@ -236,5 +250,96 @@ func TestCreateFromChosenBaseAndDiscardingRemoval(t *testing.T) {
 	git("-C", repo, "show-ref", "--verify", "refs/heads/topic")
 	if len(m.rows) != 1 || m.input.Value() != "" {
 		t.Fatalf("the list must start over once its row is gone: %d rows, filter %q", len(m.rows), m.input.Value())
+	}
+}
+
+// A cell without a background shows the terminal's own colour through the
+// picker, which is most visible on terminals whose theme differs from it.
+func TestEveryCellIsPainted(t *testing.T) {
+	login := worktree.Worktree{Path: "/code/api.worktrees/feature-login", Branch: "feature/login", Head: "ff3087d1aa", Locked: true, LockReason: "on a USB drive"}
+	trees := []worktree.Worktree{{Path: "/code/api", Branch: "main", Main: true, Current: true}, login}
+	statuses := map[string]worktree.Status{"/code/api": {}, login.Path: {Unstaged: 2, Ignored: 1, Upstream: "origin/feature/login", Ahead: 1, Subject: "validate email"}}
+	for name, keys := range map[string][]string{
+		"empty filter":     nil,
+		"typed filter":     {"feature"},
+		"nothing matches":  {"zzz zzz"},
+		"worktree options": {"login", "tab"},
+		"create options":   {"topic", "tab"},
+		"base picker":      {"topic", "tab", "down", "enter", "ma"},
+		"pull request":     {"#42"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := loadedPicker(trees, []worktree.Ref{{Name: "main"}, {Name: "origin/feature/search", Remote: true, LocalName: "feature/search"}}, statuses)
+			m.resize(64, 14)
+			press(t, m, keys...)
+			assertPainted(t, m.View(), 64)
+
+			m.problem = "worktree \"/code/api.worktrees/topic\" was created, but setup failed:\nnpm ERR! missing script\nexit status 1"
+			assertPainted(t, m.View(), 64)
+		})
+	}
+	t.Run("removal and move", func(t *testing.T) {
+		login.Locked = false
+		m := loadedPicker([]worktree.Worktree{trees[0], login}, nil, statuses)
+		m.resize(64, 14)
+		press(t, m, "login", "tab", "down", "enter")
+		assertPainted(t, m.View(), 64)
+		press(t, m, "esc", "down", "enter", "../elsewhere")
+		if m.mode != moveMode {
+			t.Fatal("expected the move prompt")
+		}
+		assertPainted(t, m.View(), 64)
+	})
+}
+
+func assertPainted(t *testing.T, view string, width int) {
+	t.Helper()
+	painted := false
+	for number, line := range strings.Split(view, "\n") {
+		if got := ansi.StringWidth(line); got != width {
+			t.Fatalf("line %d is %d cells wide, want %d: %q", number+1, got, width, ansi.Strip(line))
+		}
+		column := 0
+		for i := 0; i < len(line); {
+			if strings.HasPrefix(line[i:], "\x1b[") {
+				end := i + strings.IndexByte(line[i:], 'm')
+				codes := strings.Split(line[i+2:end], ";")
+				for c := 0; c < len(codes); c++ {
+					switch codes[c] {
+					case "", "0", "49":
+						painted = false
+					case "48":
+						painted = true
+						fallthrough
+					case "38": // skip the colour's own arguments
+						if c+1 < len(codes) && codes[c+1] == "2" {
+							c += 4
+						} else {
+							c += 2
+						}
+					}
+				}
+				i = end + 1
+				continue
+			}
+			_, size := utf8.DecodeRuneInString(line[i:])
+			if !painted {
+				t.Fatalf("line %d, column %d has no background: %q", number+1, column+1, ansi.Strip(line))
+			}
+			column++
+			i += size
+		}
+	}
+}
+
+func TestPullRequestsAreOfferedFromANumberOrURL(t *testing.T) {
+	m := loadedPicker([]worktree.Worktree{{Path: "/code/api", Branch: "main", Main: true}}, nil, nil)
+	press(t, m, "#42")
+	if name, kind, _ := m.rowText(m.rows[0]); name != "#42" || kind != "pull request" {
+		t.Fatalf("a pull request number must be the first thing offered: %v", rowNames(m))
+	}
+	press(t, m, "esc", "https://github.com/octo/api/pull/42/files")
+	if len(m.rows) != 1 || m.rows[0].pr != "https://github.com/octo/api/pull/42" {
+		t.Fatalf("a pull request URL must offer only that pull request: %v", rowNames(m))
 	}
 }

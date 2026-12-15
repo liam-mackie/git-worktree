@@ -29,21 +29,49 @@ func command(out, errOut io.Writer) *cobra.Command {
 	var directory string
 	root := &cobra.Command{
 		Use: "wt", Short: "Manage Git worktrees from the command line or terminal UI",
-		Long:         "Manage Git worktrees without a separate registry. Run wt in a terminal to browse, or wt list for scriptable output.\n\nNew worktrees default to a sibling <repo>.worktrees directory. Set a repository override with:\n  git config --local wt.root ../custom-worktrees\nRelative wt.root paths are anchored to the main checkout; --path is relative to -C or your current directory.\n\nInstall current-shell navigation and completions with: wt shell install\nAfter activation, Enter in wt or wt tui changes your shell's directory. Use wt switch [branch-or-path] for direct navigation, or wt pick to print a selected path for scripts.",
+		Long: `Manage Git worktrees without a separate registry. Run wt in a terminal to browse, or wt list for scriptable output.
+
+Settings are TOML. ".wt.toml" at the top of the main checkout applies to that repository;
+"wt/config.toml" in your configuration folder (~/.config, or %AppData% on Windows) applies to
+every repository, and can hold a [repo.<folder name>] table for one repository. The narrowest
+setting wins: the repository's own file, then its table, then the shared top level.
+
+  path  = '~/worktrees/{repo}/{branch}'    # where new worktrees go
+  copy  = [".env", "config/*.local.json"]  # copied from the main checkout into each new worktree
+  setup = "npm install"                    # run in each new worktree
+
+  [repo.calamari]                          # in wt/config.toml: only for the repository in a folder named calamari
+  path = 'W:\git\worktrees\{repo}\{branch-path}'
+
+In path, {repo} is the repository's folder name, {branch} the branch with its slashes as hyphens
+(lm/test becomes lm-test), and {branch-path} the branch with its slashes kept as folders
+(lm/test becomes lm\test on Windows). The default is ../{repo}.worktrees/{branch},
+relative to the main checkout. Copies never replace an existing file. The setup command runs with
+WT_MAIN, WT_WORKTREE and WT_BRANCH set.
+
+Install current-shell navigation and completions with: wt shell install
+After activation, Enter in wt or wt tui changes your shell's directory. Use wt switch [branch-or-path] for direct navigation, or wt pick to print a selected path for scripts.`,
 		SilenceUsage: true, SilenceErrors: true,
 		Args: cobra.NoArgs,
 	}
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.PersistentFlags().StringVarP(&directory, "directory", "C", ".", "Run in this repository directory")
+	// Commands print the paths they create on stdout, so the setup command reports on stderr.
 	open := func(cmd *cobra.Command) (*worktree.Service, error) {
-		return worktree.Open(cmd.Context(), directory)
+		s, err := worktree.Open(cmd.Context(), directory)
+		if err == nil {
+			s.Output = errOut
+		}
+		return s, err
 	}
 	browse := func(cmd *cobra.Command, requireSelection bool) error {
 		s, err := open(cmd)
 		if err != nil {
 			return err
 		}
+		// The picker owns the screen; it shows setup output only on failure.
+		s.Output = nil
 		path, err := tui.Run(cmd.Context(), s)
 		if err != nil {
 			return err
@@ -147,6 +175,26 @@ func command(out, errOut io.Writer) *cobra.Command {
 	create.Flags().StringVar(&from, "from", "HEAD", "Starting commit or ref (no implicit fetch)")
 	create.Flags().StringVar(&newPath, "path", "", "Destination directory instead of the generated path")
 	root.AddCommand(create)
+	root.AddCommand(&cobra.Command{Use: "pr <number-or-url>", Short: "Check out a GitHub pull request in its own worktree (requires gh)", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := open(cmd)
+			if err != nil {
+				return err
+			}
+			reference, ok := worktree.PullRequestReference(args[0])
+			if !ok {
+				reference, ok = worktree.PullRequestReference("#" + args[0])
+			}
+			if !ok {
+				return fmt.Errorf("%q is not a pull request number or URL", args[0])
+			}
+			path, err := s.PullRequest(cmd.Context(), reference)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(out, path)
+			return err
+		}})
 	var addPath string
 	var detached bool
 	add := &cobra.Command{Use: "add <branch-or-ref>", Short: "Add a worktree for an existing local branch or detached ref", Args: cobra.ExactArgs(1),

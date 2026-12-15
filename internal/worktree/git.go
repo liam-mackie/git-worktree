@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -50,9 +51,12 @@ func invokeGit(ctx context.Context, directory string, combined bool, args ...str
 	return stdout.Bytes(), stderr.Bytes(), nil
 }
 
-func gitEnvironment() []string {
+// environment is what wt inherited, without the variables that would point
+// Git, or a command run on its behalf, at another repository. Each entry in
+// set replaces an inherited value.
+func environment(set ...string) []string {
 	inherited := os.Environ()
-	environment := make([]string, 0, len(inherited)+3)
+	result := make([]string, 0, len(inherited)+len(set))
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
 		if runtime.GOOS == "windows" {
@@ -63,15 +67,21 @@ func gitEnvironment() []string {
 		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 			"GIT_PREFIX", "GIT_INTERNAL_SUPER_PREFIX", "GIT_IMPLICIT_WORK_TREE",
-			"GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "LC_ALL", "GIT_OPTIONAL_LOCKS",
-			"GIT_NO_LAZY_FETCH":
+			"GIT_SHALLOW_FILE", "GIT_GRAFT_FILE":
 			// -C selects the repository and status must inspect its real index.
 			// Inherited repository-local paths must not redirect either operation.
 			continue
 		}
-		environment = append(environment, entry)
+		if slices.ContainsFunc(set, func(replacement string) bool { return strings.HasPrefix(replacement, key+"=") }) {
+			continue
+		}
+		result = append(result, entry)
 	}
-	return append(environment, "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1")
+	return append(result, set...)
+}
+
+func gitEnvironment() []string {
+	return environment("LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1")
 }
 
 func gitExitCode(err error, code int) bool {

@@ -5,17 +5,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
 
 // Service operates on Git's own worktree registrations. Directory is the
-// invocation directory; MainPath and Root are shared by every linked checkout.
+// invocation directory; MainPath is shared by every linked checkout.
 type Service struct {
 	Directory string
 	MainPath  string
-	Root      string
-	commonDir string
+	// Output receives what the setup command prints. Without it the output is kept
+	// and shown only when the command fails.
+	Output io.Writer
+
+	commonDir    string
+	pathTemplate string
+	copyPatterns []string
+	setup        string
 }
 
 func Open(ctx context.Context, directory string) (*Service, error) {
@@ -45,23 +52,8 @@ func Open(ctx context.Context, directory string) (*Service, error) {
 	// Git lists the main checkout (or bare repository) first. In particular,
 	// the main path is not inferred by stripping .git from the common directory.
 	s.MainPath = trees[0].Path
-	root := s.MainPath + ".worktrees"
-	configured, err := runGit(ctx, directory, false, "config", "--local", "--null", "--get", "wt.root")
-	if err != nil && !gitExitCode(err, 1) {
-		return nil, fmt.Errorf("read repository wt.root setting: %w", err)
-	}
-	if err == nil {
-		if len(configured) == 0 || configured[len(configured)-1] != 0 {
-			return nil, errors.New("Git returned an invalid wt.root setting")
-		}
-		root = string(configured[:len(configured)-1])
-		if root == "" {
-			return nil, errors.New("wt.root is empty; set a directory with 'git config --local wt.root <path>' or unset the setting")
-		}
-	}
-	s.Root, err = canonicalPath(s.MainPath, root)
-	if err != nil {
-		return nil, fmt.Errorf("resolve worktree root: %w", err)
+	if err := s.loadSettings(); err != nil {
+		return nil, err
 	}
 	return s, nil
 }

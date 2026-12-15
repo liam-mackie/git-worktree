@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -57,7 +59,7 @@ func (s *Service) create(ctx context.Context, branch, from, path string, track b
 	if _, err := runGit(ctx, s.Directory, false, args...); err != nil {
 		return "", fmt.Errorf("create worktree for %q: %w", branch, err)
 	}
-	return destination, nil
+	return destination, s.provision(ctx, destination, branch)
 }
 
 // Track creates a local tracking branch for an explicit remote-tracking ref.
@@ -118,7 +120,7 @@ func (s *Service) Add(ctx context.Context, ref, path string, detach bool) (strin
 	if _, err := runGit(ctx, s.Directory, false, args...); err != nil {
 		return "", fmt.Errorf("add worktree for %q: %w", ref, err)
 	}
-	return destination, nil
+	return destination, s.provision(ctx, destination, name)
 }
 
 func protectedWorktree(tree Worktree, action string) error {
@@ -162,8 +164,24 @@ func (s *Service) Remove(ctx context.Context, target string, force bool) error {
 		args = append(args, "--force")
 	}
 	args = append(args, "--", tree.Path)
-	_, err = runGit(ctx, s.Directory, false, args...)
-	return err
+	if _, err := runGit(ctx, s.Directory, false, args...); err != nil {
+		return err
+	}
+	// A nested layout leaves release/ behind once release/2020.4 is gone, and
+	// an empty one would block a later branch called release. The worktree is
+	// recognised by its surviving parent, since Git may have registered it
+	// under another spelling of the same folder, such as a substituted drive.
+	if expected, err := s.PlannedPath(tree.Branch); err == nil && strings.HasSuffix(s.template(), "{branch-path}") &&
+		filepath.Base(expected) == filepath.Base(tree.Path) && samePath(filepath.Dir(expected), filepath.Dir(tree.Path)) {
+		parent := tree.Path
+		for range strings.Count(tree.Branch, "/") {
+			parent = filepath.Dir(parent)
+			if os.Remove(parent) != nil {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) Move(ctx context.Context, target, path string) (string, error) {

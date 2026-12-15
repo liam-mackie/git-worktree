@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -27,6 +28,7 @@ const (
 type row struct {
 	tree   *worktree.Worktree // an existing worktree
 	ref    *worktree.Ref      // a branch without a worktree, or a base candidate
+	pr     string             // a pull request, as the GitHub CLI names it
 	create bool               // the typed name as a new branch
 	head   bool               // base candidate: wherever wt was started
 }
@@ -59,6 +61,7 @@ type picker struct {
 	ctx           context.Context
 	service       *worktree.Service
 	styles        styles
+	gh            bool // the GitHub CLI is installed
 	width, height int
 
 	trees    []worktree.Worktree
@@ -100,8 +103,8 @@ type doneMsg struct {
 	err          error
 }
 
-func newPicker(ctx context.Context, service *worktree.Service) *picker {
-	m := &picker{ctx: ctx, service: service, styles: newStyles(), width: 78, height: 24, loading: true}
+func newPicker(ctx context.Context, service *worktree.Service, styles styles) *picker {
+	m := &picker{ctx: ctx, service: service, styles: styles, width: 78, height: 24, loading: true}
 	m.input = textinput.New()
 	m.input.Prompt = "> "
 	m.input.PromptStyle = m.styles.muted
@@ -111,6 +114,8 @@ func newPicker(ctx context.Context, service *worktree.Service) *picker {
 	m.input.Cursor.TextStyle = m.styles.normal
 	m.borrowInput("", "type to find or create a worktree")
 	m.input.Focus()
+	_, err := exec.LookPath("gh")
+	m.gh = err == nil
 	return m
 }
 
@@ -208,7 +213,9 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = ""
 		switch {
 		case msg.err != nil:
+			// A failed setup still leaves a new worktree to show.
 			m.problem = msg.err.Error()
+			return m, m.reload()
 		case msg.open != "":
 			m.selection = msg.open
 			return m, tea.Quit
@@ -317,6 +324,9 @@ func (m *picker) rebuild() {
 		}
 		return
 	}
+	if reference, ok := worktree.PullRequestReference(value); ok {
+		m.rows = append(m.rows, row{pr: reference})
+	}
 	held := make(map[string]bool, len(m.trees)) // branches that already have a worktree
 	for i := range m.trees {
 		tree := &m.trees[i]
@@ -352,7 +362,7 @@ func (m *picker) rebuild() {
 		}
 		m.rows = append(m.rows, row{ref: ref})
 	}
-	if !held[value] && !local[value] && printableInput(value) && strings.TrimSpace(value) == value {
+	if !held[value] && !local[value] && printableInput(value) && strings.TrimSpace(value) == value && !strings.Contains(value, "://") {
 		m.rows = append(m.rows, row{create: true})
 	}
 }
@@ -378,6 +388,12 @@ func (m *picker) enter() tea.Cmd {
 		m.base = row.ref
 		m.browse()
 		m.openMenu(createMenu, nil, 0)
+	case row.pr != "":
+		reference := row.pr
+		return m.act("Checking out the pull request…", func(ctx context.Context) (string, string, error) {
+			path, err := service.PullRequest(ctx, reference)
+			return path, "", err
+		})
 	case row.tree != nil:
 		return m.open(*row.tree)
 	case row.create:
@@ -489,7 +505,7 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 		menu.info = append(menu.info, m.styles.muted.Render(m.short(tree.Path)))
 		switch {
 		case tree.Bare:
-			menu.info = append(menu.info, "Bare repository: there are no files to open here")
+			menu.info = append(menu.info, m.styles.normal.Render("Bare repository: there are no files to open here"))
 		case tree.Missing:
 			menu.info = append(menu.info, m.styles.danger.Render("The folder is missing"))
 		case !known:
@@ -513,11 +529,11 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 					summary += " · up to date with " + upstream
 				}
 			}
-			menu.info = append(menu.info, summary)
+			menu.info = append(menu.info, m.styles.normal.Render(summary))
 			menu.info = append(menu.info, m.styles.muted.Render(shortHead(tree.Head)+" "+safeText(status.Subject)))
 		}
 		if tree.Locked {
-			menu.info = append(menu.info, "Locked "+safeText(tree.LockReason))
+			menu.info = append(menu.info, m.styles.normal.Render("Locked "+safeText(tree.LockReason)))
 		}
 		unavailable, fixed := "", ""
 		switch {
@@ -571,9 +587,9 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 		}
 	case removeMenu:
 		menu.crumbs = []string{branchLabel(tree), "Remove"}
-		menu.info = []string{"Deletes the folder " + m.short(tree.Path) + "."}
+		menu.info = []string{m.styles.normal.Render("Deletes the folder " + m.short(tree.Path) + ".")}
 		if tree.Branch != "" {
-			menu.info = append(menu.info, "The branch "+branchLabel(tree)+" is kept.")
+			menu.info = append(menu.info, m.styles.normal.Render("The branch "+branchLabel(tree)+" is kept."))
 		}
 		confirm := menuItem{label: "Remove", danger: true, run: func() tea.Cmd {
 			return m.act("Removing…", func(ctx context.Context) (string, string, error) {
@@ -596,9 +612,9 @@ func (m *picker) openMenu(kind menuKind, parent *optionMenu, index int) {
 		menu.items = []menuItem{{label: "Cancel", run: func() tea.Cmd { m.menu = m.menu.parent; return nil }}, confirm}
 	case createMenu:
 		menu.crumbs = []string{"New worktree"}
-		menu.info = []string{
-			"New branch " + safeText(m.branch),
-			m.styles.muted.Render("in " + m.short(service.Root)),
+		menu.info = []string{m.styles.normal.Render("New branch " + safeText(m.branch))}
+		if path, err := service.PlannedPath(m.branch); err == nil {
+			menu.info = append(menu.info, m.styles.muted.Render("in "+m.short(path)))
 		}
 		menu.items = []menuItem{
 			{label: "Create from " + m.baseLabel(), run: m.create},
@@ -651,6 +667,10 @@ func (m *picker) state(tree worktree.Worktree) string {
 
 func (m *picker) rowText(row row) (name, state, detail string) {
 	switch {
+	case row.pr != "" && m.gh:
+		return "#" + row.pr[strings.LastIndexByte(row.pr, '/')+1:], "pull request", "check out with the GitHub CLI"
+	case row.pr != "":
+		return "#" + row.pr[strings.LastIndexByte(row.pr, '/')+1:], "pull request", "needs the GitHub CLI (gh)"
 	case row.tree != nil:
 		return branchLabel(*row.tree), m.state(*row.tree), m.short(row.tree.Path)
 	case row.create:
@@ -691,14 +711,14 @@ func (m *picker) View() string {
 			body = append(body, style.Render(cell(line, m.width-1)))
 		}
 	} else {
-		body = []string{m.input.View(), ""}
+		body = []string{m.inputLine(), ""}
 		switch m.mode {
 		case baseMode:
 			crumbs = []string{"New worktree", "Start from"}
 		case moveMode:
 			crumbs, hint = []string{branchLabel(m.target), "Move"}, "enter move · esc back"
 			body = append(body,
-				"Moves "+m.short(m.target.Path)+". Its branch and files are kept.",
+				m.styles.normal.Render("Moves "+m.short(m.target.Path)+". Its branch and files are kept."),
 				m.styles.muted.Render("Relative to "+safeText(m.service.Directory)))
 		default:
 			hint = m.browseHint()
@@ -740,14 +760,28 @@ func (m *picker) View() string {
 	title = " " + ansi.Truncate(title, m.width-4, "…") + " "
 	border := m.styles.border
 	frame := []string{border.Render("┌─") + m.styles.title.Render(title) + border.Render(strings.Repeat("─", max(0, m.width-1-ansi.StringWidth(title)))+"┐")}
+	// Every cell is painted. A line carries its own styles, so the padding
+	// around it is styled separately: text after a line's reset would otherwise
+	// show the terminal's background instead of the picker's.
 	for _, line := range body {
-		frame = append(frame, border.Render("│")+m.styles.normal.Render(cell(" "+line, m.width))+border.Render("│"))
+		padding := strings.Repeat(" ", max(0, m.width-1-ansi.StringWidth(line)))
+		frame = append(frame, border.Render("│")+m.styles.normal.Render(" ")+ansi.Truncate(line, m.width-1, "")+ansi.ResetStyle+m.styles.normal.Render(padding)+border.Render("│"))
 	}
 	frame = append(frame,
 		border.Render("├"+strings.Repeat("─", m.width)+"┤"),
 		border.Render("│")+m.styles.muted.Render(cell(" "+hint, m.width))+border.Render("│"),
 		border.Render("└"+strings.Repeat("─", m.width)+"┘"))
 	return strings.Join(frame, "\n")
+}
+
+func (m *picker) inputLine() string {
+	if m.input.Value() != "" {
+		return m.input.View()
+	}
+	// The text input pads an empty field's placeholder with unstyled spaces.
+	cursor := m.input.Cursor
+	cursor.SetChar(" ")
+	return m.styles.muted.Render(m.input.Prompt) + cursor.View() + m.styles.muted.Render(m.input.Placeholder)
 }
 
 func (m *picker) browseHint() string {
@@ -779,9 +813,10 @@ func (m *picker) feedback() []string {
 	if text == "" {
 		return nil
 	}
-	lines := strings.Split(ansi.Wrap(safeText(text), max(1, m.width-2), pathBreaks), "\n")
-	if len(lines) > 3 {
-		lines = append(lines[:2], "…")
+	lines := strings.Split(ansi.Wrap(safeText(strings.Join(strings.Fields(text), " ")), max(1, m.width-2), pathBreaks), "\n")
+	if len(lines) > 4 {
+		// An error opens with what failed and ends with why.
+		lines = append(lines[:1:1], "…", lines[len(lines)-2], lines[len(lines)-1])
 	}
 	for i := range lines {
 		lines[i] = style.Render(lines[i])

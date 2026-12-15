@@ -46,6 +46,32 @@ wt remove feature/login              delete a worktree, keep the branch
 
 `wt --help` lists the rest.
 
+## Pull requests
+
+Type `#123` into the picker, or paste a pull request's URL, and press Enter. wt asks the GitHub CLI to fetch it and gives it a worktree of its own. `wt pr 123` does the same from the command line. You need `gh` installed and signed in.
+
+## Settings
+
+Settings go in a TOML file called `wt/config.toml` in your config folder. That's `~/.config` on macOS and Linux, `%AppData%` on Windows. The top of the file applies to every repository, and a `[repo.<name>]` table applies to the repository whose folder has that name.
+
+```toml
+path  = 'W:\git\worktrees\{repo}\{branch}'
+copy  = [".env"]
+
+[repo.calamari]
+path  = 'W:\git\worktrees\{repo}\{branch-path}'
+copy  = [".env", "config/*.local.json"]
+setup = "npm install"
+```
+
+A repository can also carry its own `.wt.toml` at the top of its main checkout, with the same three keys. The narrowest setting wins: the repository's own file, then its table, then the top of the shared file.
+
+`path` is where new worktrees go, and it has three placeholders. `{repo}` is the repository's folder name. `{branch}` is the branch with its slashes turned into hyphens, so `lm/test` becomes `lm-test`. `{branch-path}` keeps the slashes as folders, which gives `lm\test` on Windows. With the table above, `release/2020.4` in calamari lands in `W:\git\worktrees\calamari\release\2020.4`. Use single quotes around Windows paths so the backslashes are taken literally. Leave `path` out and worktrees sit beside the checkout in `<repo>.worktrees`.
+
+`copy` lists files, folders or globs to copy from the main checkout into each new worktree. It never replaces a file Git checked out, which suits untracked things like `.env`.
+
+`setup` is a command that runs in the new worktree once the copies are done. Git's own shell runs it, so the same line works on Windows. It can read `WT_MAIN`, `WT_WORKTREE` and `WT_BRANCH`.
+
 ## License
 
 [MIT](LICENSE)

@@ -42,7 +42,7 @@ func Run(ctx context.Context, service *worktree.Service) (string, error) {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	m := newPicker(ctx, service)
+	m := newPicker(ctx, service, newStyles(lipgloss.NewRenderer(os.Stderr)))
 	if width, height, sizeErr := term.GetSize(int(os.Stderr.Fd())); sizeErr == nil {
 		m.resize(width, height)
 	}
@@ -82,10 +82,9 @@ type styles struct {
 	border   lipgloss.Style
 }
 
-func newStyles() styles {
-	// Capability detection and all styling belong to stderr, never the captured
-	// stdout channel that carries the selected, unescaped path.
-	renderer := lipgloss.NewRenderer(os.Stderr)
+// The renderer belongs to stderr: capability detection and all styling stay
+// off the captured stdout channel that carries the selected, unescaped path.
+func newStyles(renderer *lipgloss.Renderer) styles {
 	base := renderer.NewStyle().Foreground(lipgloss.Color("#cad3f5")).Background(lipgloss.Color("#24273a"))
 	return styles{
 		normal:   base,
